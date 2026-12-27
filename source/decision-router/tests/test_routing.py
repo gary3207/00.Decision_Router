@@ -223,7 +223,23 @@ class ProjectPinTest(Base):
             plugin._decide_turn(data, "pin-l", agent, "anthropic", "claude-haiku-5-5")
         self.assertEqual(calls, [("", "local-qwen4")])
         self.assertEqual((data["decision"].key, data["provider"]), ("custom//m/Qwen4-35B.gguf", "custom"))
+        self.assertEqual(data["decision"].effort, "xhigh")
         self.assertEqual(self.asked, [])
+
+    def test_local_main_turn_sends_and_shows_xhigh(self):
+        model = self.LOCALS["local-qwen4"]["model"]
+        request = {"model": model, "reasoning_effort": "medium"}  # what Hermes fills in on its own
+        call = lambda turn, provider="custom", req=request: plugin.on_llm_request(
+            turn_id=turn, session_id="loc", provider=provider, request=req, api_mode="chat_completions")
+        plugin._turn["loc-1"] = {"provider": "custom", "decision": pol.Decision(f"custom/{model}", "xhigh", ["프로젝트 고정"])}
+        plugin._turn["loc-2"] = {"skip": "문맥에 이미지가 있어 현재 모델 유지"}
+        plugin._turn["loc-3"] = {"error": "timeout_or_transport"}
+        with patch.object(plugin, "_local_aliases", return_value=self.LOCALS):
+            for turn in ("loc-1", "loc-2", "loc-3"):
+                self.assertEqual(call(turn)["request"]["reasoning_effort"], "xhigh", turn)
+            self.assertIsNone(call("loc-2", "anthropic", {"model": "claude-haiku-5-5"}))  # other live models stay untouched
+        self.assertEqual(request["reasoning_effort"], "medium")
+        self.assertIn("effort xhigh", plugin._headline(plugin._turn["loc-1"], plugin._turn["loc-1"]["applied_effort"]))
 
     def test_pinned_local_model_delegation_uses_lease_or_refuses(self):
         with patch.object(plugin, "_project_route", return_value="local:local-qwen4"), \
@@ -232,6 +248,7 @@ class ProjectPinTest(Base):
                 r = plugin._make_backend().route_task({"goal": "x"}, {"model": "default"})
             self.assertEqual((r["model"], r["base_url"], r["fallback_providers"]),
                              ("/m/Qwen4-35B.gguf", "http://127.0.0.1:8081/v1", []))
+            self.assertEqual(r["reasoning_effort"], "xhigh")
             self.assertTrue(plugin._lease_path().exists())
             with patch.object(plugin, "_local_unavailable", return_value="다른 요청 처리 중"):
                 with self.assertRaises(Exception) as cm:
@@ -804,8 +821,9 @@ class LocalTest(Base):
 
     def test_local_tag_at_context_budget_runs_without_jev(self):
         self.slots[0]["n_ctx"] = 8196
-        r = self.route(context="#sub:flash a")
+        r = self.route(context="#sub:flash@low a")  # a named effort never lowers the local model
         self.assertEqual(r["model"], self.LOCAL.split("/")[1])
+        self.assertEqual(r["reasoning_effort"], "xhigh")
         self.assertEqual(r["label"], "로컬(수동 #sub:flash)")
         self.assertEqual(self.asked, [])
 
@@ -881,7 +899,7 @@ class LocalTest(Base):
                                          "Test command: python3 -m unittest test_cli")
         self.assertEqual((r["provider"], r["model"], r["base_url"]), ("custom", "glm-5.3-flash",
                                                                       "http://127.0.0.1:8080/v1"))
-        self.assertNotIn("reasoning_effort", r)  # the local server has one setting
+        self.assertEqual(r["reasoning_effort"], "xhigh")  # local always runs at xhigh, whatever was named
         row = json.loads((HOME / "decision-router" / "usage.jsonl").read_text().splitlines()[-1])
         self.assertEqual((row["difficulty"], row["jev_ms"]), (2, 300))
         self.assertTrue(r["label"].startswith("로컬(기타 · 난이도 2 · 중요도 보통) · Route-ID "), r["label"])

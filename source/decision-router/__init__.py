@@ -447,13 +447,22 @@ def on_llm_request(**kw):
         return None
     if "decision" not in data:
         if "error" in data or "skip" in data:
-            return None
+            return _unrouted(kw)
         provider = str(kw.get("provider") or "")
         model = str((kw.get("request") or {}).get("model") or kw.get("model") or "")
         _guarded_decide(data, str(kw.get("session_id") or ""), provider=provider, model=model)
         if "decision" not in data:
-            return None
+            return _unrouted(kw)
     return _apply(kw, data)  # later calls of the same turn (tool loop, retries) reuse the decision
+
+
+def _unrouted(kw: dict):
+    """The turn keeps the live model (image, failed Decision API): untouched, except that a local one still gets its effort."""
+    request = dict(kw.get("request") or {})
+    if not _is_local(str(kw.get("provider") or ""), str(request.get("model") or "")):
+        return None
+    request["reasoning_effort"] = LOCAL_EFFORT
+    return {"request": request, "source": "decision-router", "reason": f"{request['model']}/{LOCAL_EFFORT}"}
 
 
 def _guarded_decide(data: dict, session_id: str, agent=None, provider: str = "", model: str = "") -> None:
@@ -530,6 +539,7 @@ def _decide_turn(data: dict, session_id: str, agent, provider: str, model: str) 
                 data["error"] = f"{tag}: {error}"
                 return
             key = f"{agent.provider}/{agent.model}"
+            effort = LOCAL_EFFORT
         elif agent is None and key.split("/", 1)[0] != provider:
             data["error"] = f"{tag}: {key.split('/', 1)[1]}로 전환할 수 없습니다(세션 에이전트 없음)"
             return
@@ -545,7 +555,7 @@ def _decide_turn(data: dict, session_id: str, agent, provider: str, model: str) 
     providers = {c["provider"] for c in allowed}
     usage = _usage(providers, block=False)
     if agent is not None and _local_route() and router.all_low(providers, usage) and not _move_to_local(data, agent):
-        return commit(f"{agent.provider}/{agent.model}", default_effort, ["잔량 부족 → 로컬"])
+        return commit(f"{agent.provider}/{agent.model}", LOCAL_EFFORT, ["잔량 부족 → 로컬"])
     cands = [c for c in allowed if agent is not None or c["provider"] == provider]
     ab = _ab(block=False)
     if not sel.facts(cands, aa, ab, "other", 1):
@@ -661,6 +671,8 @@ def _apply(kw: dict, data: dict):
         sent = d.effort
     elif data["provider"] == "anthropic":
         sent = _apply_anthropic_effort(request, target, d.effort)
+    elif _is_local(data["provider"], target):
+        request["reasoning_effort"] = sent = LOCAL_EFFORT
     data["applied"], data["applied_effort"] = target, sent
     return {"request": request, "source": "decision-router", "reason": f"{target}/{d.effort}"}
 
@@ -860,6 +872,7 @@ def _make_backend():
 # ── local model (subagents only): model_aliases entry, one slot, lease until subagent_stop ──────────────────
 
 LOCAL_LABEL = "로컬"
+LOCAL_EFFORT = "xhigh"  # every local route, whatever effort was named: the local model always runs at xhigh
 LEASE_TTL, LEASE_START_GRACE = 7200 + 600, 120  # 2h task budget + margin; a lease never claimed by a child expires
 LOCAL_CONTEXT_RESERVE = 8192  # room for system prompt, tools and generation
 _lease_lock = threading.Lock()
@@ -876,6 +889,10 @@ def _local_aliases() -> dict:
         return router.local_choices(load_config_readonly().get("model_aliases"))
     except Exception:
         return {}
+
+
+def _is_local(provider: str, model: str) -> bool:
+    return any((a.get("provider") or "custom", a.get("model")) == (provider, model) for a in _local_aliases().values())
 
 
 def _local_route(alias: str = "") -> dict | None:
@@ -996,7 +1013,7 @@ def _go_local(task: Mapping, local: dict, row: dict, why: str) -> tuple[dict | N
             return None, reason
         _write_json(_lease_path(), {"goal": (task.get("goal") or "")[:300], "ts": time.time(), "child": None})
         try:
-            result = _record_task({**local, "label": f"{LOCAL_LABEL}({why})"}, {**row, "local": why})
+            result = _record_task({**local, "reasoning_effort": LOCAL_EFFORT, "label": f"{LOCAL_LABEL}({why})"}, {**row, "local": why})
         except Exception:
             _lease_path().unlink(missing_ok=True)
             raise

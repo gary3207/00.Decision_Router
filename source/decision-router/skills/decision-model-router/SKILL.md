@@ -1,7 +1,7 @@
 ---
 name: decision-model-router
 description: "Use when setting up model routing or delegating subagents."
-version: 0.24.1
+version: 0.24.2
 author: gary3207
 license: MIT
 ---
@@ -104,8 +104,8 @@ user asks, for example because models changed or new scores are needed:
 The local model (a `model_aliases` entry on a llama-server or Splash server; currently `local-glimmer`, Muse Glimmer 1.5 on
 muse-inference port 8081) saves subscription tokens and takes one task at a time. A main turn runs locally only with a
 project pin (`local:<alias>`), when the user names it ("로컬로 해줘", `#glimmer`; that turn only), or when every
-subscription is below 5%. It needs `delegation.backend: decision`: with
-`default` Hermes never asks Decision Router, so `local_alias` has no effect. Older records mention GLM-5.3-Flash
+subscription is below 5%. Every local route, main turn or subagent, runs at effort `xhigh`, whatever effort was named
+(`#sub:glimmer@low`). It needs `delegation.backend: decision`: with `default` Hermes never asks Decision Router, so `local_alias` has no effect. Older records mention GLM-5.3-Flash
 (`local-flash`, `#sub:flash`, 65,536-token slot); that setup is retired.
 
 **Division of work: you design and review, the local model implements.** It does well on implementation whose design

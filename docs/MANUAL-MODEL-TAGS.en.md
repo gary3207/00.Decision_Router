@@ -14,7 +14,7 @@ Add `@effort` (low, medium, high, xhigh) after the name if you want. A sentence 
 #claude-opus-5-5@xhigh 이 버그 원인을 같이 봐줘
 ```
 
-- Use the name of a cloud model in the allowed list, or the local name (`#glimmer`). Without an effort, the configured default applies.
+- Use the name of a cloud model in the allowed list, or the local name (`#glimmer`). Without an effort, the configured default applies. The local model always runs at `xhigh`, even if you write `@low`.
 - It applies only to this turn. If the next message is a follow-up, the same cloud model is kept; a new topic is routed again.
 
 ### Subagent delegation (delegate_task)
