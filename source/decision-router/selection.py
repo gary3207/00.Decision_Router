@@ -2,8 +2,8 @@
 
 A pair (provider/model, effort) must pass two gates in turn; the scores are never blended, so a weakness in one
 category cannot hide in an average:
-  1. A/B: on questions of the same category up to the job's difficulty, at most EXTRA_WRONG more wrong answers than
-     the best allowed pair. An answer that is right but badly formatted counts as right.
+  1. A/B: on questions of the same category up to the job's difficulty, at most EXTRA_WRONG more wrong answers
+     per run on average than the best allowed pair. An answer that is right but badly formatted counts as right.
   2. AA index: at least PASS_SHARE of the best allowed pair's index, by what the job needs (difficulty + importance).
 The cheapest pair left wins; the fastest when the user asked for speed.
 """
@@ -27,72 +27,62 @@ BALANCE_GAP = 20  # %p of weekly quota: a provider this far behind the fullest o
 def _cells(line: str) -> list:
     for a, b in (("\u2060", ""), ("\u2011", "-"), ("\u00a0", " "), ("**", ""), ("<br>", " ")):
         line = line.replace(a, b)
+    line = re.sub(r"<sup>.*?</sup>", "", line)
+    line = re.sub(r"\[([^]]+)\]\([^)]+\)", r"\1", line)
     return [" ".join(c.split()) for c in line.strip().strip("|").split("|")]
 
 
-def _tables(text: str, start: str) -> list:
-    """Every markdown table whose first header cell is ``start``: (last '## ' title or <summary> before it, rows)."""
-    out, title, rows = [], "", None
-    for line in text.splitlines():
-        if line.startswith("|"):
-            cells = _cells(line)
-            if rows is None:
-                rows = []
-                if cells[0] == start:
-                    out.append((title, rows))
-            if not set(cells[0]) <= set("- :"):
-                rows.append(cells)
-            continue
-        rows = None
-        if line.startswith("## "):
-            title = _cells(line[3:])[0]
-        elif line.startswith("<summary>"):
-            title = _cells(re.sub(r"<[^>]+>", "", line))[0]
+def _seconds(text: str) -> float:
+    return sum(float(n) * {"시간": 3600, "분": 60, "초": 1}[u]
+               for n, u in re.findall(r"(\d+(?:\.\d+)?)\s*(시간|분|초)", text))
+
+
+def _tables(page: str) -> dict:
+    """{'### ' heading: {구성: {column: cell}}} of the overall ranking; the open-weight one before it repeats the headings."""
+    section = re.search(r"(?ms)^## 전체 순위(.*?)(?=^## |\Z)", page)
+    out = {}
+    for heading, body in re.findall(r"(?ms)^### ([^\n]+)\n(.*?)(?=^### |\Z)", section[1] if section else ""):
+        head, *rows = [_cells(line) for line in body.splitlines() if line.startswith("|")] or [[]]
+        out[heading] = {r.get("구성"): r for r in (dict(zip(head, row)) for row in rows[1:])}
     return out
 
 
-def _seconds(text: str) -> int:
-    return sum(int(n) * {"시간": 3600, "분": 60, "초": 1}[u] for n, u in re.findall(r"(\d+)\s*(시간|분|초)", text))
+def _levels(row: dict, runs: int) -> list:
+    """[(right, right but badly formatted, asked) for L1..L6]: answers over all runs, from averages like '9.3 (+0.7)'."""
+    out = {}
+    for column, cell in row.items():
+        if level := re.fullmatch(r"L(\d+) .* (\d+)", column):
+            right, extra = re.fullmatch(r"([\d.]+)(?: \(\+([\d.]+)\))?", cell).groups(default=0)
+            out[int(level[1])] = round(float(right) * runs), round(float(extra) * runs), int(level[2])
+    if sorted(out) != [1, 2, 3, 4, 5, 6]:
+        raise ValueError(f"A/B: levels {sorted(out)}")
+    return [out[i] for i in sorted(out)]
 
 
-def _full_name(name: str, effort: str, names) -> str:
-    """Cloud rows are named 'Model (effort)' outside the score table, local rows just 'Model'."""
-    return f"{name} ({effort})" if f"{name} ({effort})" in names else name
-
-
-def parse_ab(overall: str, questions: str, failures: str) -> list:
-    """[{name, effort, levels: {category: [[right, asked] for L1..L5]}, secs: {category: seconds}}].
-    The question table has short column names in the score table's order, so every column is checked against the
-    score table's totals: a changed layout raises instead of giving a model someone else's results."""
-    korean = {v: k for k, v in CATEGORIES.items()}
-    scores = next((rows for title, rows in _tables(overall, "순위") if title == "모델별 점수표"), None)
-    if not scores:
-        raise ValueError("A/B: no 모델별 점수표 table")
-    times = {korean[title.split()[0]]: {r[1]: _seconds(r[4]) for r in rows[1:]}
-             for title, rows in _tables(overall, "순위") if title.split()[0] in korean}
-    asked = [r for _, rows in _tables(questions, "ID") for r in rows[1:]]
-    if set(times) != set(CATEGORIES) or not asked:
-        raise ValueError("A/B: time or question tables missing")
-    misformatted = {(title.split(" · ")[0], r[0]) for title, rows in _tables(failures, "문항")
-                    for r in rows[1:] if "형식 오류" in r[2:3]}
-    out = []
-    for i, row in enumerate(scores[1:]):
-        name, effort = row[1], row[2]
-        full = _full_name(name, effort, times["coding"])
-        levels = {c: [[0, 0] for _ in range(5)] for c in CATEGORIES}
-        strict = dict.fromkeys(CATEGORIES, 0)
-        for q in asked:
-            cat, cell = korean[q[1]], levels[korean[q[1]]][int(q[0][1]) - 1]
-            ok = q[3 + i].startswith("✅")
-            strict[cat] += ok
-            cell[0] += ok or (full, q[0]) in misformatted
-            cell[1] += 1
-        for cat, text in zip(CATEGORIES, row[3:7]):
-            right, extra = re.fullmatch(r"(\d+)(?: \(\+(\d+)\))?", text).groups()
-            if (strict[cat], sum(a for a, _ in levels[cat])) != (int(right), int(right) + int(extra or 0)):
-                raise ValueError(f"A/B: {full} {cat} does not add up to {text}")
-        out.append({"name": name, "effort": effort, "levels": levels, "secs": {c: times[c][full] for c in CATEGORIES}})
-    return out
+def parse_ab(pages: dict) -> list:
+    """{category: page} -> [{name, effort, levels: {category: [[right, asked] for L1..L6]}, secs: {category: seconds}}],
+    all per run on average. Rows are joined by name and checked against the run totals: a changed layout raises instead
+    of giving a model wrong scores."""
+    found = {}
+    try:
+        for category in CATEGORIES:
+            tables = _tables(pages[category])
+            for full, row in tables["점수"].items():
+                effort = row["추론 강도"]
+                passed = [int(cell) for column, cell in row.items() if re.fullmatch(r"\d+회", column)]
+                n = len(passed)
+                levels = _levels(tables["난이도별 평균 통과"][full], n)
+                right, extra, _ = map(sum, zip(*levels))
+                if not n or (right, extra) != (sum(passed), int(row["형식만 틀림"])):
+                    raise ValueError(f"A/B: {full} {category} does not add up")
+                item = found.setdefault((full.removesuffix(f" ({effort})"), effort), {"levels": {}, "secs": {}})
+                item["levels"][category] = [[(ok + extra) / n, asked] for ok, extra, asked in levels]
+                item["secs"][category] = _seconds(tables["소요시간과 속도"][full][f"{n}회 합계"]) / n
+    except (KeyError, AttributeError) as exc:  # a table, column or row is gone, or a cell reads differently
+        raise ValueError(f"A/B: page layout changed: {exc!r}") from exc
+    if not found or any(len(item["secs"]) != len(CATEGORIES) for item in found.values()):
+        raise ValueError("A/B: no models, or not the same ones in every category")
+    return [{"name": name, "effort": effort, **item} for (name, effort), item in found.items()]
 
 
 # ── gates ─────────────────────────────────────────────────────────────────────
@@ -149,7 +139,7 @@ def local_fact(model, aa, ab, name, category, difficulty):
 
 def need(difficulty: int, importance: int) -> int:
     """1..6. Work that is easy but does harm when wrong still needs 4."""
-    return max(4 if importance == 2 else 1, difficulty + importance - 1)
+    return min(len(PASS_SHARE), max(4 if importance == 2 else 1, difficulty + importance - 1))
 
 
 def choose(table: dict, level: int, usable=None, fast: bool = False) -> list:
@@ -161,7 +151,8 @@ def choose(table: dict, level: int, usable=None, fast: bool = False) -> list:
     bar = PASS_SHARE[level - 1] * max(f["index"] for f in table.values())
     best = min((f["wrong"] for f in table.values() if f["wrong"] is not None), default=0)
     strong = [p for p in pool if table[p]["index"] >= bar]
-    passing = [p for p in strong if table[p]["wrong"] is not None and table[p]["wrong"] <= best + EXTRA_WRONG] \
+    passing = [p for p in strong  # rounded: averages of three runs are not exact floats
+               if table[p]["wrong"] is not None and round(table[p]["wrong"] - best, 1) <= EXTRA_WRONG] \
         or [p for p in strong if table[p]["wrong"] is None] \
         or [max(pool, key=lambda p: table[p]["index"])]
     order = ("secs", "cost") if fast else ("cost", "secs")

@@ -70,7 +70,7 @@ class Ctx:
 
 
 def judged(difficulty=1, importance=1, category="other", cont=0.0, fast=0.0, named=None, which=None):
-    """What the API says about the work; difficulty is 1..5."""
+    """What the API says about the work; difficulty is 1..6."""
     a = {"category": {"type": "choice", "probabilities": {category: 0.9}},
          "difficulty": {"type": "score", "score": difficulty - 1, "probabilities": {}},
          "importance": {"type": "score", "score": importance, "probabilities": {}},
@@ -324,6 +324,7 @@ class PolicyTest(unittest.TestCase):
         self.assertEqual(pol.judge(judged(2.3, 2)).difficulty, 3)
         self.assertEqual(pol.judge(judged(2.04, 2)).difficulty, 2)
         self.assertEqual(pol.judge(judged(5, 2)).difficulty, 5)
+        self.assertEqual([pol.judge(judged(6, i)).difficulty for i in (1, 2)], [6, 6])
 
     def test_model_questions_only_when_a_model_is_named(self):
         self.assertNotIn("named", pol.turn_questions({"models": {}, "effort": ""}))

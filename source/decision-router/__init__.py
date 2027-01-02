@@ -39,7 +39,7 @@ from . import selection as sel
 logger = logging.getLogger("decision-router")
 AA_URL = "https://artificialanalysis.ai/api/v2/language/models/free?page={}"
 AB_URL = "https://raw.githubusercontent.com/gary3207/00.Model_AB_Test/main/docs/{}.md"
-STALE_DAYS = 7  # scores older than this are flagged in the header
+STALE_DAYS = 2  # refreshed daily, so older scores mean failing refreshes: flagged in the header
 AA_TTL, USAGE_TTL = 24 * 3600, 300  # AA free tier: 1000 req/day, asks callers to cache
 TURN_TIMEOUT, TASK_TIMEOUT = 1.5, 3.0
 _ctx = None
@@ -251,7 +251,7 @@ def _fetch_ab() -> list:
     def page(name):
         with urllib.request.urlopen(AB_URL.format(name), timeout=10) as r:
             return r.read().decode("utf-8")
-    return sel.parse_ab(page("overall"), page("questions"), page("failures"))
+    return sel.parse_ab({category: page(category) for category in sel.CATEGORIES})
 
 
 def _ab(block: bool = True) -> list:

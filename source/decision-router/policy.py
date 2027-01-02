@@ -29,13 +29,15 @@ CATEGORY_Q = {"type": "choice", "instructions": "What kind of work does `prompt`
     "other": "anything else: conversation, explanation, planning, strategy, research, writing, legal or financial "
              "documents, file operations"}}
 DIFFICULTY_Q = {"type": "score", "instructions": "How hard is it to do what `prompt` asks completely and correctly?",
-                "criteria": [  # the A/B test's L1..L5
+                "criteria": [  # the A/B test's L1..L6
                     "One basic rule or fact; a typo, lookup, greeting or tiny edit",
                     "Two rules combined, ordinary edge cases; a small routine script, edit or note",
                     "Several conditions to keep consistent across steps, states or a few files",
                     "Must hold invariants across modules, versions or conflicting sources; unclear cause to find",
                     "Plausible approaches fail; needs proof, optimality, concurrency, large scope or open design with "
-                    "trade-offs"]}
+                    "trade-offs",
+                    "Strong experts usually get it wrong at first: needs a non-obvious algorithm at large scale, an exact "
+                    "count over every case or a proof that nothing better exists, with interacting traps and no easy check"]}
 IMPORTANCE_Q = {"type": "score", "instructions": "How much harm is done if the result of `prompt` is wrong?", "criteria": [
     "None: casual talk, practice, curiosity or a rough draft",
     "Ordinary work: someone uses it, but a mistake is noticed and fixed cheaply",
@@ -67,7 +69,7 @@ def turn_questions(named: dict | None = None) -> dict:
 @dataclass
 class Judgement:
     category: str
-    difficulty: int     # 1..5
+    difficulty: int     # 1..6
     importance: int     # 0..2
     cont: float
     fast: bool
@@ -85,7 +87,7 @@ def judge(answers: dict, named: dict | None = None) -> Judgement:
     # High importance rounds an unclear difficulty up: picking too weak a model is the costlier mistake there.
     level = math.ceil(score - 0.05) if importance == 2 else round(score)
     models = list((named or {}).get("models") or {})
-    return Judgement(_top(answers["category"]), min(5, max(1, level + 1)), importance,
+    return Judgement(_top(answers["category"]), min(len(DIFFICULTY_Q["criteria"]), max(1, level + 1)), importance,
                      float((answers.get("continuation") or {}).get("noul", 0.0)),
                      float((answers.get("fast") or {}).get("noul", 0.0)) >= 0.5,
                      _top(answers["named"]) if "named" in answers else "mention",

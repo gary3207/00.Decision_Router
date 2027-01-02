@@ -38,7 +38,7 @@ Each main turn and each delegated task calls the Decision API (now Jev) **once**
 | Judged by the API | Values |
 |---|---|
 | Category | coding, reasoning, summary, classification, other |
-| Difficulty | 1–5 (the A/B test's L1–L5 scale) |
+| Difficulty | 1–6 (the A/B test's L1–L6 scale) |
 | Importance | low, normal, high (hard to undo: sending, deploying, deleting, payments, contracts) |
 | Is it a follow-up; does the user want it fast (main turns only) | yes/no |
 | Is a model being requested (main turns only) | run, delegate, only mentioned (asked only when the message contains a model name or effort) |
@@ -46,8 +46,8 @@ Each main turn and each delegated task calls the Decision API (now Jev) **once**
 A model and effort pair must pass these gates **in turn**; scores are never blended.
 
 1. **Usable**: on the allowlist, with at least 5% quota left (when another subscription has quota).
-2. **A/B test**: on questions of the same category up to that difficulty, at most one more wrong answer than the best pair. Right answers in the wrong format count as right. Work outside the four categories skips this gate.
-3. **AA index**: the engineering index for coding, the intelligence index otherwise, must reach the pass line. `need = difficulty + importance (0–2) − 1`, at least 4 when importance is high.
+2. **A/B test**: on questions of the same category up to that difficulty, at most one more wrong answer than the best pair (averaged over the test runs). Right answers in the wrong format count as right. Work outside the four categories skips this gate.
+3. **AA index**: the engineering index for coding, the intelligence index otherwise, must reach the pass line. `need = difficulty + importance (0–2) − 1`, at least 4 when importance is high and never above 6.
 
    | Need | 1 | 2 | 3 | 4 | 5 | 6 |
    |---|---|---|---|---|---|---|
@@ -110,7 +110,7 @@ llm_request middleware
 ### Rules
 - **Candidates**: The models on the allowlist (`candidates.json`). A model without an AA index or cost is never picked automatically but can be named directly.
 - **Quota**: When a provider has less than 5% remaining and another provider has quota available, its models are removed from the candidates. When all are low and a local model is configured and idle, main turns and delegations go to the local model (main-turn header: `잔량 부족 → 로컬`; they return to cloud models when quota recovers). If the local model is unavailable or quota is unknown, all cloud candidates are retained. Project pins, manual tags and `decision_model` take priority.
-- **Score refresh**: A/B results and AA are read again every 24 hours. On failure the last good data stays in use, and after 7 days the status line says so (`A/B 점수 N일 전`). If the A/B pages change layout and the totals no longer add up, the new scores are not accepted. Set `local_ab_name` to the local model's row name.
+- **Score refresh**: A/B results and AA are read again every 24 hours. A/B results come from the overall ranking on each category page (`docs/coding.md`, `reasoning.md`, `summary.md`, `classification.md`). On failure the last good data stays in use, and after 2 days the status line says so (`A/B 점수 N일 전`). If the A/B pages change layout and the totals no longer add up, the new scores are not accepted. Set `local_ab_name` to the local model's row name.
 - **Delegation labels**: The result label shows the judgement, such as `router 코딩 · 난이도 4 · 중요도 보통` (category, difficulty, importance), or `로컬(코딩 · 난이도 2 · 중요도 보통)` for the local model.
 - **Cost baseline**: The comparison baseline for `/router report` is **the model the session started with**, even across provider switches. If the user changes the model manually with `/model`, that model becomes the new baseline and continuation detection starts over.
 - **Cache cost calculation**: Actual cost uses cache tokens reported by the provider. Cache reads cost 10% of the input price and writes 125% (based on Anthropic's 5-minute TTL and GPT-5.6+; AA does not provide cache prices, so these ratios are used). The first call on a turn that switches models separately reports the loss relative to retaining the cache on the same model as `모델 전환 N턴에서 잃은 cache`. This amount is already included in actual cost and is not added again. Switching models within the same provider (e.g., Opus→Haiku) also incurs a loss because the cache is not shared.
@@ -359,6 +359,7 @@ If `provider`, `model`, and `api_mode` in the output differ from their initial v
 ## Changelog
 | Version | Changes |
 |---|---|
+| 0.24.3 | Fixed A/B scores stuck at December 27 after the A/B repository changed layout (`questions.md` and `failures.md` removed): three-run average scores and times are read from the category pages, and difficulty now has 6 levels to match the A/B test's new L6. Old scores are now flagged after 2 days instead of 7 |
 | 0.24.2 | The local model always runs at effort `xhigh`: project pins, tags, models named in a sentence, the low-quota switch and delegation, whatever effort was named. Fixed main turns on the local model not sending an effort at all, which showed `effort 기본` in the header (including local turns where routing is skipped because of an image or a Jev error) |
 | 0.24.1 | Fixed picking a subscription that had reached its usage limit, which showed `provider 전환 실패 … is not connected`: a provider whose logins are all in cooldown now counts as 0% quota instead of unknown (main turns, delegation and the switch to local) |
 | 0.24.0 | Shows the picked model above the Desktop input while a turn runs (install the Desktop plugin `desktop/plugin.js` separately). Model selection is unchanged |

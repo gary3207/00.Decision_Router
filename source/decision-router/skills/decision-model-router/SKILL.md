@@ -1,7 +1,7 @@
 ---
 name: decision-model-router
 description: "Use when setting up model routing or delegating subagents."
-version: 0.24.2
+version: 0.24.3
 author: gary3207
 license: MIT
 ---
