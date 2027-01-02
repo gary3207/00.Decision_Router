@@ -1,6 +1,7 @@
 import importlib.util
 import io
 import json
+import os
 import sqlite3
 import subprocess
 import sys
@@ -751,6 +752,15 @@ class LocalTest(Base):
         http = patch.object(plugin.urllib.request, "urlopen", side_effect=self.llama)
         self.open_url = http.start()
         self.addCleanup(http.stop)
+        self.processes = {os.getpid(): time.time() - 3600}  # pid -> start time
+
+        def process(pid):
+            if pid not in self.processes:
+                raise ValueError(pid)
+            return types.SimpleNamespace(create_time=lambda: self.processes[pid])
+        ps = patch.dict(sys.modules, {"psutil": types.SimpleNamespace(Process=process, Error=ValueError)})
+        ps.start()
+        self.addCleanup(ps.stop)
         self.save(HAIKU, SOL)
         self.reply = judged(1)
         session = patch.object(plugin, "_parent_session_id", return_value="parent")
@@ -932,9 +942,129 @@ class LocalTest(Base):
             self.assertEqual(self.route()["provider"], provider)
             plugin._lease_path().unlink(missing_ok=True)
 
-    def test_named_effort_stays_on_cloud_models(self):
+    def test_named_effort_keeps_the_local_model_a_candidate(self):
+        def route():
+            r = plugin._make_backend().route_task({"goal": "x", "decision_effort": "high"}, {"model": ""})
+            return r["model"], r["reasoning_effort"], r["label"]
+        self.assertEqual(route()[:2], ("glm-5.3-flash", "xhigh"))  # the local model still runs at its own effort
+        self.assertEqual(route()[:2], ("claude-haiku-5-5", "high"))  # slot taken: the cheapest cloud model at that effort
+        plugin._lease_path().unlink()
+        self.quota(anthropic=96, openai_codex=97)
+        self.assertIn("잔량 부족", route()[2])
+        plugin._lease_path().unlink()
+        self.quota(anthropic=3, openai_codex=3)
+        self.reply = judged(5)
+        self.assertEqual(route()[:2], ("gpt-6-sol", "high"))  # too hard for the local model
+
+    def test_named_effort_without_scores_still_finds_a_cloud_model_when_local_is_busy(self):
+        (HOME / "decision-router" / "aa-cache.json").write_text(json.dumps([r for r in AA if not r["slug"].endswith("-high")]))
+        self.slots[0]["is_processing"] = True
         r = plugin._make_backend().route_task({"goal": "x", "decision_effort": "high"}, {"model": ""})
         self.assertEqual((r["model"], r["reasoning_effort"]), ("claude-haiku-5-5", "high"))
+        self.assertIn("로컬 불가(다른 요청 처리 중)", r["label"])
+
+    def test_main_turn_holds_the_local_slot_until_it_ends(self):
+        agent = FakeAgent("anthropic", "claude-haiku-5-5")
+        self.assertEqual(self.main_turn(agent, judged(1), session="a", turn="a1")["decision"].key, self.LOCAL)
+        r = self.route()
+        self.assertEqual(r["provider"], "anthropic")
+        self.assertIn("로컬 불가(대화에서 사용 중)", r["label"])
+        other = self.main_turn(FakeAgent("anthropic", "claude-haiku-5-5"), judged(1), session="b", turn="b1")["decision"]
+        self.assertEqual(other.key, HAIKU)
+        self.assertIn("로컬 불가(대화에서 사용 중)", other.tags)
+        plugin.on_session_end(turn_id="b1")  # not the holder
+        plugin.on_session_end()
+        self.assertEqual(self.route()["provider"], "anthropic")
+        # an unreleased slot never blocks its own conversation
+        self.assertEqual(self.main_turn(agent, judged(1, cont=0.9), session="a", turn="a2")["decision"].key, self.LOCAL)
+        plugin.on_session_end(turn_id="a1")
+        self.assertEqual(self.route()["provider"], "anthropic")
+        plugin.on_session_end(turn_id="a2")
+        self.assertEqual(self.route()["provider"], "custom")
+
+    def test_slot_of_a_dead_process_is_free(self):
+        self.main_turn(FakeAgent("anthropic", "claude-haiku-5-5"), judged(1), session="a", turn="a1")
+        self.processes.clear()
+        self.assertEqual(self.route()["provider"], "custom")
+        plugin._lease_path().unlink()
+        self.main_turn(FakeAgent("anthropic", "claude-haiku-5-5"), judged(1), session="a", turn="a1")
+        self.processes[os.getpid()] = time.time() + 60  # the pid was reused by a later process
+        self.assertEqual(self.route()["provider"], "custom")
+
+    def test_delegated_task_keeps_main_turns_off_the_local_model(self):
+        agent = FakeAgent("anthropic", "claude-haiku-5-5")
+        self.main_turn(agent, judged(1), session="a", turn="a1")
+        plugin.on_session_end(turn_id="a1")
+        self.assertEqual(self.route()["provider"], "custom")
+        d = self.main_turn(agent, judged(1, cont=0.9), session="a", turn="a2")["decision"]  # even one already on local
+        self.assertEqual(d.key, HAIKU)
+        self.assertIn("로컬 불가(다른 위임 처리 중)", d.tags)
+
+    def test_failed_switch_to_local_gives_the_slot_back(self):
+        agent = FakeAgent("anthropic", "claude-haiku-5-5")
+        data = {"state": {"prompt": "x"}, "turn": "a1"}
+        self.reply = judged(1)
+        with patch.object(plugin, "_switch_provider", side_effect=RuntimeError("no")):
+            plugin._decide_turn(data, "a", agent, "", "")
+        self.assertEqual(data["decision"].key, HAIKU)
+        self.assertFalse(plugin._lease_path().exists())
+
+    def test_named_local_task_takes_over_the_slot_of_its_own_conversation(self):
+        self.main_turn(FakeAgent("anthropic", "claude-haiku-5-5"), judged(1), session="other", turn="o1")
+        with self.assertRaisesRegex(RouteError, "대화에서 사용 중"):
+            self.route(goal="#sub:flash do it")
+        plugin.on_session_end(turn_id="o1")
+        self.main_turn(FakeAgent("anthropic", "claude-haiku-5-5"), judged(1), session="parent", turn="p1")
+        self.assertEqual(self.route(goal="auto")["provider"], "anthropic")  # an automatic pick has a cloud alternative
+        self.assertEqual(self.route(goal="#sub:flash do it")["provider"], "custom")
+        plugin.on_session_end(turn_id="p1")  # the parent's turn ends first: the task keeps the slot
+        self.assertEqual(self.route(goal="second")["provider"], "anthropic")
+
+    def start_turn(self, agent, turn, pin=None, **kw):
+        """A turn through the real hook."""
+        with patch.object(plugin, "_find_agent", return_value=agent), patch.object(plugin, "_project_route", return_value=pin), \
+                patch.object(plugin, "_switch_provider", self._local_switch):
+            return plugin.on_pre_llm_call(**{"session_id": "s", "turn_id": turn, "user_message": "hello", **kw})
+
+    def test_turn_that_stays_on_local_without_routing_takes_the_slot(self):
+        agent = FakeAgent("custom", "glm-5.3-flash")
+        agent.base_url = "http://127.0.0.1:8080/v1"
+        image = [{"type": "image_url", "image_url": {"url": "x"}}]
+        for turn, kw in (("t1", {"user_message": image}), ("t2", {"pin": "local:local-flash"}), ("t3", {"pin": plugin.EXCLUDED})):
+            with self.subTest(turn=turn):
+                self.assertIsNone(self.start_turn(agent, turn, **kw))
+                self.assertIn("대화에서 사용 중", self.route()["label"])
+                plugin.on_session_end(turn_id=turn)
+                self.assertFalse(plugin._lease_path().exists())
+
+    def test_exclusive_run_keeps_everything_off_the_local_model(self):
+        hold = HOME / "hold.json"
+        plugin._ctx.settings["local_hold_file"] = str(hold)
+        self.assertEqual(plugin._hold_reason(), "")  # no file
+        hold.write_text(json.dumps({"pid": 4242, "reason": "A/B test v9"}))
+        self.addCleanup(hold.unlink)
+        self.assertEqual(plugin._hold_reason(), "")  # its owner is gone
+        self.processes[4242] = time.time() - 60
+        why = "A/B test v9 진행 중"
+        r = self.route()
+        self.assertEqual(r["provider"], "anthropic")
+        self.assertIn(f"로컬 불가({why})", r["label"])
+        with self.assertRaisesRegex(RouteError, why):
+            self.route(goal="#sub:flash do it")
+        cloud = FakeAgent("anthropic", "claude-haiku-5-5")
+        self.assertEqual(self.main_turn(cloud, judged(1))["decision"].key, HAIKU)
+        self.assertIsNone(self.start_turn(cloud, "c1"))
+        # no other model may take these turns: they stop instead of disturbing the run or moving to the cloud
+        local = FakeAgent("custom", "glm-5.3-flash")
+        local.base_url = "http://127.0.0.1:8080/v1"
+        image = [{"type": "image_url", "image_url": {"url": "x"}}]
+        for agent, kw in ((local, {"user_message": image}), (local, {"pin": plugin.EXCLUDED}), (cloud, {"pin": "local:local-flash"})):
+            out = self.start_turn(agent, "h1", **kw)
+            self.assertEqual(out["action"], "block")
+            self.assertIn(why, out["message"])
+        self.assertFalse(plugin._lease_path().exists())
+        hold.write_text("{}")
+        self.assertIn("확인 실패", plugin._hold_reason())  # unreadable: assume it is running
 
     def test_local_done_records_status_and_written_files(self):
         self.route()
@@ -1011,19 +1141,21 @@ class LocalTest(Base):
         self.assertEqual((agent.provider, agent.model), ("openai-codex", "gpt-6-sol"))
         self.assertEqual(data2["decision"].key, SOL)
 
-    def main_turn(self, agent, reply, text="hello", session="m1"):
+    @staticmethod
+    def _local_switch(a, provider, model):
+        a.switched.append(model)
+        if model == "local-flash":
+            a.provider, a.model, a.base_url = "custom", "glm-5.3-flash", "http://127.0.0.1:8080/v1"
+        elif model == "heretic-flash":
+            a.provider, a.model, a.base_url = "custom", "Flash-Heretic", "http://127.0.0.1:8080/v1"
+        else:
+            a.provider, a.model, a.base_url = provider, model, ""
+
+    def main_turn(self, agent, reply, text="hello", session="m1", turn=""):
         """One main turn on a live agent; returns its data. Switching to the alias moves the agent to its endpoint."""
-        def switch(a, provider, model):
-            a.switched.append(model)
-            if model == "local-flash":
-                a.provider, a.model, a.base_url = "custom", "glm-5.3-flash", "http://127.0.0.1:8080/v1"
-            elif model == "heretic-flash":
-                a.provider, a.model, a.base_url = "custom", "Flash-Heretic", "http://127.0.0.1:8080/v1"
-            else:
-                a.provider, a.model, a.base_url = provider, model, ""
         self.reply = reply
-        data = {"state": {"prompt": text}}
-        with patch.object(plugin, "_switch_provider", switch):
+        data = {"state": {"prompt": text}, "turn": turn or session}
+        with patch.object(plugin, "_switch_provider", self._local_switch):
             plugin._decide_turn(data, session, agent, "", "")
         return data
 
@@ -1110,9 +1242,11 @@ class LocalTest(Base):
         with patch.object(plugin, "_switch_provider", self._heretic_switch(agent)):
             plugin._decide_turn(data, "heretic-manual", agent, "anthropic", "claude-haiku-5-5")
         self.assertEqual((data["decision"].key, data["decision"].effort), ("custom/Flash-Heretic", "xhigh"))
+        plugin._lease_path().unlink()  # the turn is over
         agent = FakeAgent("anthropic", "claude-haiku-5-5")
         d = self.main_turn(agent, judged(1, named="run"), "로컬 모델로 해줘", session="heretic-direct")["decision"]
         self.assertEqual((d.key, d.tags), ("custom/Flash-Heretic", ["직접 지정"]))
+        plugin.on_session_end(turn_id="heretic-direct")
         # Manual delegation tag still uses it.
         r = self.route(goal="#sub:heretic-flash write tests")
         self.assertEqual((r["provider"], r["model"], r["reasoning_effort"]),
@@ -1211,12 +1345,13 @@ class LocalTest(Base):
 
     def test_attempt_lock_is_exclusive_across_processes(self):
         code = "import sqlite3, sys; sqlite3.connect(sys.argv[1], timeout=0).execute('BEGIN IMMEDIATE')"
-        cmd = [sys.executable, "-c", code, str(plugin._home() / "attempt-lock.sqlite3")]
-        with plugin._attempt_lock():
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("database is locked", result.stderr)
-        subprocess.run(cmd, check=True, timeout=5)
+        for name in ("attempt", "lease"):
+            cmd = [sys.executable, "-c", code, str(plugin._home() / f"{name}-lock.sqlite3")]
+            with plugin._process_lock(name):
+                result = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("database is locked", result.stderr)
+            subprocess.run(cmd, check=True, timeout=5)
 
     def test_local_requires_a_bound_session_to_track_retries(self):
         with patch.object(plugin, "_parent_session_id", return_value=""):

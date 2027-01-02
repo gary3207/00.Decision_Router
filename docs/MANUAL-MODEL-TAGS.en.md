@@ -55,8 +55,9 @@ A refused delegation does not start, and the parent agent receives the reason. T
 | Message | Cause | What to do |
 |---|---|---|
 | `#sub:이름: 허용 목록 또는 로컬 별칭에 없는 이름입니다` | Unsupported name (for example `#sub:flash`, `#sub:glm53`) | Use `#sub:glimmer` or an allowed cloud tag |
-| `#sub:glimmer: 로컬 불가(다른 요청 처리 중)` or `로컬 불가(다른 위임 처리 중)` | The local server handles one task at a time and is busy (no queue) | Retry later, or remove the tag to delegate to a cloud model |
+| `#sub:glimmer: 로컬 불가(다른 요청 처리 중)` `로컬 불가(다른 위임 처리 중)` or `로컬 불가(대화에서 사용 중)` | The local model takes one job at a time and is in use (no waiting) | Retry later, or remove the tag to delegate to a cloud model |
 | `#sub:glimmer: 로컬 불가(미디어 작업 중)` | A media job holds the local lock | Retry after the media job finishes |
+| `#sub:glimmer: 로컬 불가(A/B test … 진행 중)` | An A/B test has turned the local model off | Retry after the test ends, or remove the tag to delegate to a cloud model |
 | `#sub:glimmer: 로컬 불가(문맥 한도 초과: …)` | `goal` and `context` exceed the local server's input budget | Shorten the input, or remove the tag to delegate to a cloud model |
 | `#sub:glimmer: 로컬 불가(서버 응답 없음)` or `로컬 불가(토큰 수 확인 실패)` | The server, `/slots` (`/status` for Splash), or `/tokenize` is unavailable | Check the server, or remove the tag |
 | Main `⚠️ 라우팅 안 됨 · 수동 #glimmer: 로컬 불가(…)` | The local server is busy or not responding | The current model answers; retry later |

@@ -1,7 +1,7 @@
 ---
 name: decision-model-router
 description: "Use when setting up model routing or delegating subagents."
-version: 0.25.0
+version: 0.26.0
 author: gary3207
 license: MIT
 ---
@@ -130,11 +130,13 @@ Test command: <cmd>                      (tests you wrote first, or existing tes
    difficulty 5.
 2. **Say what matters early**: only the first 2,000 characters of `goal` and 1,000 of `context` are judged. State real
    risks there (deploys, deletes, payments). Put a `Test command:` line in implementation cards.
-3. The local model is skipped (label `로컬 불가(<reason>)`) while a media job holds `local_media_lock`, another
-   delegated task holds the local lease, or the server is down/busy. There is no queue: an auto-routed task goes to a
-   cloud model, while `#sub:<local>` and a local pin are refused. In a parallel batch only one task runs locally; the
-   rest fall back to cloud. The lease does not cover sessions that chose the local model directly, Kanban jobs on the same
-   server, or two processes (Desktop and gateway) claiming at the same instant; those cases queue inside the server.
+3. The local model is skipped (label `로컬 불가(<reason>)`) while a media job holds `local_media_lock`, an exclusive run
+   such as an A/B test holds `local_hold_file`, another conversation or task holds the single local slot, or the server is
+   down/busy. Main turns hold the slot until they end, tasks until the child stops. There is no queue: an auto-routed task
+   goes to a cloud model, while `#sub:<local>` and a local pin are refused. In a parallel batch only one task runs locally;
+   the rest fall back to cloud, and so does automatic delegation from a conversation that itself runs locally. A turn that
+   can only run locally (pin, image in context) waits in the server's own queue, and is stopped with a notice during an
+   exclusive run. A named `decision_effort` keeps local a candidate; local still runs at `xhigh`.
    Decision Router uses one `local_alias` and never switches or starts the server. It tokenizes the full task goal and
    context at the configured local server and reserves 8,192 tokens from the slot's context (992,000 task tokens with
    the current 1,000,192-token Glimmer slot). A Splash server (no `/slots`) is read from `/status` as one slot; muse-inference (neither) is busy while a client connection is open, and its input is counted in UTF-8 bytes. An oversized or unmeasurable task is excluded. Files

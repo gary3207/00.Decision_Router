@@ -348,6 +348,29 @@ def _has_images(content) -> bool:
 
 
 def on_pre_llm_call(**kw):
+    out = _route_turn(**kw)
+    return _guard_local(kw) or out
+
+
+def _guard_local(kw):
+    """Hold the slot for a turn that runs on the local model whatever the router decided; block it during an exclusive run."""
+    session_id, turn_id = str(kw.get("session_id") or ""), str(kw.get("turn_id") or "")
+    agent = _find_agent(session_id)
+    if agent is None:
+        return None
+    root = _llama_root(getattr(agent, "base_url", None))
+    data = _turn.get(turn_id) or {}
+    pin = data.get("pin") if isinstance(data, dict) else None
+    if not (root and any(root == _llama_root(v.get("base_url")) for v in _local_aliases().values())
+            or isinstance(pin, str) and pin.startswith("local:")):
+        return None
+    if reason := _hold_reason():
+        return {"action": "block", "message": f"지금은 로컬 모델을 쓸 수 없습니다({reason}). 끝난 뒤에 다시 보내세요."}
+    _claim_turn(session_id, turn_id)  # a busy server queues the request itself, so the result is ignored
+    return None
+
+
+def _route_turn(**kw):
     """Remember the user's text for this turn; Jev is asked by the middleware once the provider is known."""
     if not _cfg("enabled", False):
         return None
@@ -372,10 +395,10 @@ def on_pre_llm_call(**kw):
         if has_images:
             s.pop("assigned", None)
             s.pop("fast", None)
-            _turn[turn_id] = {"skip": "문맥에 이미지가 있어 현재 모델 유지"}
+            _turn[turn_id] = {"skip": "문맥에 이미지가 있어 현재 모델 유지", "turn": turn_id}
         else:
             _turn[turn_id] = {"state": pol.build_state(text, s["recent"], bool(_cfg("send_context", True))),
-                              "manual": _manual_main(text), "pin": rule}
+                              "manual": _manual_main(text), "pin": rule, "turn": turn_id}
         if text:
             s["recent"] = (s["recent"] + [text])[-2:]
         for k in list(_turn)[: max(0, len(_turn) - _MAX_TURNS)]:
@@ -515,7 +538,7 @@ def _decide_turn(data: dict, session_id: str, agent, provider: str, model: str) 
     if agent is not None:
         provider, model = str(agent.provider or ""), str(agent.model or "")
     live = f"{provider}/{model}"
-    data.update(provider=provider, session_model=model)
+    data.update(session=session_id, provider=provider, session_model=model)
     if not model:
         data["skip"] = "세션 모델 알 수 없음"
         return
@@ -658,14 +681,18 @@ def _move_to_local(data: dict, agent, alias: str = "", used: int = 0) -> str:
         return "로컬 모델 설정이 없습니다" if not local else "로컬로 전환할 수 없습니다(세션 에이전트 없음)"
     on_local = (agent.model, (agent.base_url or "").rstrip("/")) == (local["model"], str(local["base_url"]).rstrip("/"))
     if not alias:
-        reason = _local_unavailable(local, {"goal": data["state"]["prompt"]}, used)
+        reason = _local_unavailable(local, {"goal": data["state"]["prompt"]}, used, session=data.get("session") or "")
         if reason and not (on_local and reason == "다른 요청 처리 중"):  # already on local: that connection is ours
+            return f"로컬 불가({reason})"
+        if reason := _claim_turn(data.get("session") or "", data.get("turn") or ""):
             return f"로컬 불가({reason})"
     try:
         if not on_local:
             _switch_provider(agent, "", alias or _local_alias())
     except Exception as exc:  # rolled back by Hermes
         logger.warning("decision-router: switch to local failed: %s", exc)
+        if not alias:
+            on_session_end(turn_id=data.get("turn"))
         return f"로컬 전환 실패({str(exc)[:80]})"
     data["provider"] = str(agent.provider or "")
     return ""
@@ -805,7 +832,8 @@ def _make_backend():
                 "Only when the user named a cloud model for this task: its allowed id 'provider/model'. "
                 "Omit it to let Decision Router choose.")},
                 "decision_effort": {"type": "string", "enum": list(pol.EFFORTS), "description": (
-                    "Only when the user named a reasoning effort for this task.")},
+                    "Only when the user named a reasoning effort for this task. The local model stays a candidate and "
+                    "always runs at xhigh.")},
                 "decision_retry_of": {"type": "string", "description": (
                     "Retry or resume the same goal using the latest Route-ID from its route label or task_attempts "
                     "after recording failure or a resume reason with task_verify. Omit decision_model and manual tags. "
@@ -846,9 +874,9 @@ def _make_backend():
                 if not local:
                     raise DelegationRouteError(f"프로젝트 고정 로컬 모델 {rule[6:]} 설정이 없습니다")
                 row = {"ts": round(time.time()), "kind": "task", "task": task.get("index"), "pin": True}
-                reason = _local_unavailable(local, task)
+                reason = _local_unavailable(local, task, session=_parent_session_id())
                 if not reason:
-                    result, reason = _go_local(task, local, row, "프로젝트 고정")
+                    result, reason = _go_local(task, local, row, "프로젝트 고정", session=_parent_session_id())
                     if result:
                         return {**result, "fallback_providers": []}
                 raise DelegationRouteError(f"프로젝트 고정 {rule[6:]}: {LOCAL_LABEL} 불가({reason}). 다른 모델로 옮기지 않습니다")
@@ -906,7 +934,6 @@ LOCAL_LABEL = "로컬"
 LOCAL_EFFORT = "xhigh"  # every local route, whatever effort was named: the local model always runs at xhigh
 LEASE_TTL, LEASE_START_GRACE = 7200 + 600, 120  # 2h task budget + margin; a lease never claimed by a child expires
 LOCAL_CONTEXT_RESERVE = 8192  # room for system prompt, tools and generation
-_lease_lock = threading.Lock()
 
 
 def _local_alias() -> str:
@@ -999,22 +1026,58 @@ def _lease_path() -> Path:
     return _home() / "local-lease.json"
 
 
-def _lease_active() -> bool:
+def _running_since(pid, ts) -> bool:
+    """True when the process started at or before ts; a later start means the pid was reused."""
+    import psutil
+    try:
+        return psutil.Process(pid).create_time() <= ts + 1
+    except psutil.Error:
+        return False
+
+
+def _hold_reason() -> str:
+    """The exclusive run holding the local model, or "" when none is running; an unreadable hold file is assumed running."""
+    raw = str(_cfg("local_hold_file", "") or "")
+    if not raw:
+        return ""
+    path = Path(raw).expanduser()
+    if not path.is_file():
+        return ""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        pid, reason = data["pid"], data["reason"]
+        if type(pid) is not int or not isinstance(reason, str):
+            return "로컬 점유 상태 확인 실패"
+        if not _running_since(pid, path.stat().st_mtime):
+            return ""
+    except Exception:
+        return "로컬 점유 상태 확인 실패"
+    return f"{reason} 진행 중"
+
+
+def _lease_active(session: str = "") -> bool:
     lease = _read_json(_lease_path())
     if not lease:
         return False
+    if "session" in lease:  # a main turn's lease: no time limit, only while its process lives
+        return not (session and lease.get("session") == session) and _running_since(lease.get("pid"), lease.get("ts", 0))
     return time.time() - lease.get("ts", 0) < (LEASE_TTL if lease.get("child") else LEASE_START_GRACE)
 
 
-def _local_lock_reason() -> str:
+def _local_lock_reason(session: str = "") -> str:
+    if reason := _hold_reason():
+        return reason
     lock = str(_cfg("local_media_lock", "") or "")
     if lock and Path(lock).expanduser().exists():
         return "미디어 작업 중"
-    return "다른 위임 처리 중" if _lease_active() else ""
+    if not _lease_active(session):
+        return ""
+    lease = _read_json(_lease_path())
+    return "대화에서 사용 중" if lease and "session" in lease else "다른 위임 처리 중"
 
 
-def _local_unavailable(route: dict, task: Mapping, used: int = 0) -> str:
-    if reason := _local_lock_reason():
+def _local_unavailable(route: dict, task: Mapping, used: int = 0, session: str = "") -> str:
+    if reason := _local_lock_reason(session):
         return reason
     try:
         slots = _slots(route["base_url"])
@@ -1050,10 +1113,10 @@ def _local_unavailable(route: dict, task: Mapping, used: int = 0) -> str:
     return f"문맥 한도 초과: {total} > {budget} 토큰" if total > budget else ""
 
 
-def _go_local(task: Mapping, local: dict, row: dict, why: str) -> tuple[dict | None, str]:
+def _go_local(task: Mapping, local: dict, row: dict, why: str, session: str = "") -> tuple[dict | None, str]:
     # Recheck after tokenization and Jev: another task can claim the slot while either request runs.
-    with _lease_lock:
-        if reason := _local_lock_reason():
+    with _process_lock("lease"):
+        if reason := _local_lock_reason(session):
             return None, reason
         _write_json(_lease_path(), {"goal": (task.get("goal") or "")[:300], "ts": time.time(), "child": None})
         try:
@@ -1064,15 +1127,37 @@ def _go_local(task: Mapping, local: dict, row: dict, why: str) -> tuple[dict | N
     return result, ""
 
 
+def _claim_turn(session: str, turn: str) -> str:
+    """Hold the local slot for a main turn until on_session_end; "" when claimed, else why not."""
+    with _process_lock("lease"):
+        if reason := _local_lock_reason(session):
+            return reason
+        _write_json(_lease_path(), {"session": session, "turn": turn, "pid": os.getpid(), "ts": time.time()})
+        return ""
+
+
+def on_session_end(turn_id=None, **_):
+    """Release a main turn's lease, only for the turn that claimed it."""
+    if not turn_id:
+        return
+    lease = _read_json(_lease_path())
+    if not lease or lease.get("turn") != turn_id:
+        return
+    with _process_lock("lease"):
+        lease = _read_json(_lease_path())
+        if lease and lease.get("turn") == turn_id:
+            _lease_path().unlink(missing_ok=True)
+
+
 def on_subagent_start(child_goal=None, child_session_id=None, **_):
-    with _lease_lock:
+    with _process_lock("lease"):
         lease = _read_json(_lease_path())
         if lease and not lease.get("child") and lease.get("goal") == (child_goal or "")[:300]:
             _write_json(_lease_path(), {**lease, "child": child_session_id or "?", "ts": time.time()})
 
 
 def on_subagent_stop(child_session_id=None, child_status=None, duration_ms=None, tool_call_history=None, **_):
-    with _lease_lock:
+    with _process_lock("lease"):
         lease = _read_json(_lease_path())
         if not (lease and child_session_id and lease.get("child") == child_session_id):
             return
@@ -1112,10 +1197,10 @@ def _go_named_local(task: Mapping, local: dict | None, why: str) -> dict:
     from agent.delegation_provider import DelegationRouteError
     if not local:
         raise DelegationRouteError(f"{why}: local_alias 설정을 확인하세요")
-    reason = _local_unavailable(local, task)
+    reason = _local_unavailable(local, task, session=_parent_session_id())
     if not reason:
         row = {"ts": round(time.time()), "kind": "task", "task": task.get("index"), "manual": why.rpartition(":")[2]}
-        result, reason = _go_local(task, local, row, why)
+        result, reason = _go_local(task, local, row, why, session=_parent_session_id())
         if result:
             return result
     raise DelegationRouteError(f"{why}: {LOCAL_LABEL} 불가({reason}). 원인을 확인하거나 지정을 빼세요")
@@ -1125,11 +1210,11 @@ LOCAL_MAX_FAILURES = 3
 
 
 @contextmanager
-def _attempt_lock():
-    # Serialize verdict and retry reservations across Desktop and Gateway processes.
+def _process_lock(name: str):
+    # Serialize reservations across Desktop and Gateway processes.
     home = _home()
     home.mkdir(parents=True, exist_ok=True)
-    with closing(sqlite3.connect(home / "attempt-lock.sqlite3", timeout=12)) as lock:
+    with closing(sqlite3.connect(home / f"{name}-lock.sqlite3", timeout=12)) as lock:
         lock.execute("BEGIN IMMEDIATE")
         yield
 
@@ -1171,7 +1256,7 @@ def _verify_task(session: str, attempt_id, passed, disposition=None) -> str:
                  passed is None and disposition in ("needs_input", "not_started"))):
         return _ok(error="현재 세션의 Route-ID와 passed 또는 disposition 중 하나가 필요합니다")
     result = {"disposition": disposition} if disposition else {"passed": passed}
-    with _attempt_lock():
+    with _process_lock("attempt"):
         rows = _attempt_rows(session, attempt_id)
         if not any(r.get("kind") == "task" and r.get("attempt_id") == attempt_id for r in rows):
             return _ok(error="현재 세션의 위임 기록에 없는 Route-ID입니다")
@@ -1191,7 +1276,7 @@ def _retry_task(task: Mapping, cands: dict, default: dict, local: dict | None, f
     if (not session or not isinstance(retry_of, str) or task.get("decision_model")
             or any(tag[0] == "sub" for tag in router.find_tags(text))):
         raise DelegationRouteError("재시도에는 현재 세션의 Route-ID만 사용하세요. decision_model과 #sub: 태그는 함께 쓸 수 없습니다")
-    with _attempt_lock():
+    with _process_lock("attempt"):
         rows = _attempt_rows(session, retry_of)
         previous = next((r for r in rows if r.get("kind") == "task" and r.get("attempt_id") == retry_of), None)
         verdict = next((r for r in rows if r.get("kind") == "task_verdict"), {})
@@ -1264,7 +1349,7 @@ def _route_task(task: Mapping, cands: dict, default: dict, local: dict | None, e
         if result := take_local("재시도"):
             return result
         candidate = False
-    elif candidate and not effort:
+    elif candidate:
         configured = {c["provider"] for c in router.load(_config_path()) if router.key(c) != local_key}
         if router.all_low(configured, _usage(configured, block=False)):
             if result := take_local("잔량 부족"):
@@ -1314,7 +1399,7 @@ def _route_task(task: Mapping, cands: dict, default: dict, local: dict | None, e
     def pick(with_local: bool, use_effort: str = effort) -> list:
         def usable(p):
             if p[0] == local_key:
-                return with_local and not use_effort
+                return with_local
             return p[0] in kept and (not use_effort or p[1] == use_effort)
         ranked = sel.choose(table, sel.need(j.difficulty, j.importance), usable, fast)
         if not fast:
@@ -1324,13 +1409,11 @@ def _route_task(task: Mapping, cands: dict, default: dict, local: dict | None, e
             ranked = balanced
         return ranked
 
-    ranked = pick(candidate)
-    if not ranked and effort:
-        ranked = pick(candidate, "")
+    ranked = pick(candidate) or pick(candidate, "")
     if ranked and ranked[0][0] == local_key:
         if result := take_local(basis):
             return result
-        ranked = pick(False)
+        ranked = pick(False) or pick(False, "")
     if not ranked:
         return error_path("AA 점수 없음")
     c = kept[ranked[0][0]]
@@ -1687,6 +1770,7 @@ def register(ctx):
     ctx.register_hook("transform_llm_output", on_transform_llm_output)
     ctx.register_hook("subagent_start", on_subagent_start)
     ctx.register_hook("subagent_stop", on_subagent_stop)
+    ctx.register_hook("on_session_end", on_session_end)
     ctx.register_delegation_provider(_make_backend())
     if register_section := getattr(ctx, "register_system_prompt_section", None):
         register_section("router-parent-delegation", _parent_guidance, position="after_memory", max_chars=1200)

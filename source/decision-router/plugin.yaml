@@ -1,5 +1,5 @@
 name: decision-router
-version: 0.25.0
+version: 0.26.0
 description: Picks the model and effort for every main-session turn and subagent task from user-allowed models. A Decision API (Jev) judges the work; A/B results, Artificial Analysis scores, cost and live subscription quota decide. Fails open.
 author: gary3207
 license: MIT
@@ -12,6 +12,7 @@ provides_hooks:
   - transform_llm_output
   - subagent_start
   - subagent_stop
+  - on_session_end
 provides_middleware:
   - llm_request
 optional_env:
@@ -69,4 +70,8 @@ config_schema:
     type: str
     default: ""
     description: "File that exists while a GPU media job runs; the local model is not used then"
+  local_hold_file:
+    type: str
+    default: ""
+    description: "JSON file {pid, reason} of an exclusive run such as an A/B test; while that process runs, no local model is used"
 tags: [decision-router, jev, typesafe, routing, model, delegation]
