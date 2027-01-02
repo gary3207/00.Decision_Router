@@ -1,5 +1,5 @@
 name: decision-router
-version: 0.24.3
+version: 0.25.0
 description: Picks the model and effort for every main-session turn and subagent task from user-allowed models. A Decision API (Jev) judges the work; A/B results, Artificial Analysis scores, cost and live subscription quota decide. Fails open.
 author: gary3207
 license: MIT
@@ -56,7 +56,7 @@ config_schema:
   local_alias:
     type: str
     default: ""
-    description: "One model_aliases entry of a llama-server or Splash server offered to subagents; empty = off. Tag strips the local- prefix."
+    description: "One model_aliases entry of a llama-server or Splash server offered to main turns and subagents; heretic models are excluded from automatic picks; empty = off. Tag strips the local- prefix."
   local_note:
     type: str
     default: ""

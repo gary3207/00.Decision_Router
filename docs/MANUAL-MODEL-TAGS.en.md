@@ -25,7 +25,7 @@ Add `@effort` (low, medium, high, xhigh) after the name if you want. A sentence 
 ```
 
 - The tag is recognized anywhere in the delegated task's goal or context.
-- The current local tag is `#sub:glimmer` (`local_alias: local-glimmer`). The old `#sub:qwen4`, `#sub:flash`, and `#sub:glm53` tags do not match the current local alias. For ordinary local-first delegation, see [local model delegation](../README.en.md#local-model-delegation-subagents-only) rather than forcing a manual tag.
+- The current local tag is `#sub:glimmer` (`local_alias: local-glimmer`). The old `#sub:qwen4`, `#sub:flash`, and `#sub:glm53` tags do not match the current local alias. For ordinary local-first delegation, see [local model delegation](../README.en.md#local-model) rather than forcing a manual tag.
 - Main-turn tags do not apply when the input or conversation context contains an image. To use a different model, select it in Hermes before sending the image.
 - Sub tags work only when `delegation.backend: decision`. With `default`, Decision Router never sees delegations, including tagged ones. To enable it: `/router setup`, or on the Mac `hermes config set delegation.backend decision` (current Hermes has no `/delegation` command).
 
@@ -85,6 +85,6 @@ After changing the plugin, restart the process serving that conversation. On the
 
 ## 7. Known limits
 
-- Naming the local model in the main conversation applies to one turn. To keep using it, pin the project to it.
+- Naming the local model in the main conversation applies to one turn. The next turn follows the automatic selection rules. Heretic is excluded from automatic selection, but explicit selection and project pins still work. To keep using it, pin the project to it.
 - A Glimmer slot with a 1,000,192-token context leaves 992,000 input tokens (1,000,192 − 8,192). Only the initial `goal` and `context` are checked. Files read or tool results produced during the run are not guaranteed to fit.
 - Manual choices are logged as `manual`, but reports do not count them separately from other delegations.

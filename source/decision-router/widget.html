@@ -61,7 +61,7 @@
 
   if (Object.keys(F.local).length) {  // custom-endpoint models (Hermes model_aliases): one for subagents, or none
     const det = document.createElement("details"), sum = document.createElement("summary");
-    det.open = true; sum.append("로컬 모델", Object.assign(document.createElement("span"), { className: "muted", textContent: " · 서브 에이전트 전용, 1개" })); det.append(sum);
+    det.open = true; sum.append("로컬 모델", Object.assign(document.createElement("span"), { className: "muted", textContent: " · 메인 대화와 서브 에이전트, 1개" })); det.append(sum);
     for (const [alias, text] of [["", "사용 안 함"], ...Object.entries(F.local)]) {
       const row = document.createElement("div"), lab = document.createElement("label");
       row.className = "row"; row.dataset.local = "1";

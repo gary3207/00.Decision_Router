@@ -1005,11 +1005,135 @@ class LocalTest(Base):
             self.assertEqual((data["decision"].key, data["decision"].tags), ("custom/glm-5.3-flash", ["잔량 부족 → 로컬"]))
             self.assertEqual(self.asked, [])
             self.quota(anthropic=3, openai_codex=3)
-            self.reply = judged(1, cont=0.9)
+            self.reply = judged(5, cont=0.9)  # easy work would stay on the local model
             data2 = {"state": {"prompt": "again"}}
             plugin._decide_turn(data2, "s1", agent, agent.provider, agent.model)
-        self.assertEqual((agent.provider, agent.model), ("anthropic", "claude-haiku-5-5"))
-        self.assertEqual(data2["decision"].key, "anthropic/claude-haiku-5-5")
+        self.assertEqual((agent.provider, agent.model), ("openai-codex", "gpt-6-sol"))
+        self.assertEqual(data2["decision"].key, SOL)
+
+    def main_turn(self, agent, reply, text="hello", session="m1"):
+        """One main turn on a live agent; returns its data. Switching to the alias moves the agent to its endpoint."""
+        def switch(a, provider, model):
+            a.switched.append(model)
+            if model == "local-flash":
+                a.provider, a.model, a.base_url = "custom", "glm-5.3-flash", "http://127.0.0.1:8080/v1"
+            elif model == "heretic-flash":
+                a.provider, a.model, a.base_url = "custom", "Flash-Heretic", "http://127.0.0.1:8080/v1"
+            else:
+                a.provider, a.model, a.base_url = provider, model, ""
+        self.reply = reply
+        data = {"state": {"prompt": text}}
+        with patch.object(plugin, "_switch_provider", switch):
+            plugin._decide_turn(data, session, agent, "", "")
+        return data
+
+    def test_easy_main_turn_goes_local_and_harder_work_returns_to_cloud(self):
+        agent = FakeAgent("anthropic", "claude-haiku-5-5")
+        d = self.main_turn(agent, judged(2))["decision"]
+        self.assertEqual((d.key, d.effort, d.basis), (self.LOCAL, "xhigh", "기타 · 난이도 2 · 중요도 보통"))
+        d = self.main_turn(agent, judged(2, cont=0.9), "계속해줘")["decision"]
+        self.assertEqual((d.key, d.tags), (self.LOCAL, ["이어감"]))
+        self.assertEqual(self.main_turn(agent, judged(5, cont=0.9), "이제 설계까지")["decision"].key, SOL)
+        self.assertEqual(agent.switched, ["local-flash", "gpt-6-sol"])
+
+    def test_follow_up_of_cloud_work_stays_on_cloud(self):
+        agent = FakeAgent("anthropic", "claude-haiku-5-5")
+        self.main_turn(agent, judged(5))
+        self.assertEqual(self.main_turn(agent, judged(1, cont=0.9), "응")["decision"].key, SOL)
+
+    def test_new_easy_topic_goes_local_however_long_the_conversation_is(self):
+        agent = FakeAgent("anthropic", "claude-haiku-5-5")
+        self.main_turn(agent, judged(1, 2))
+        plugin._session["m1"]["prefix"] = 50_000  # fits the 65,536-token slot; the local model is free, so it pays
+        self.assertEqual(self.main_turn(agent, judged(1))["decision"].key, self.LOCAL)
+
+    def test_main_turn_stays_on_cloud_when_local_cannot_take_it(self):
+        for why, prefix, busy in (("다른 요청 처리 중", 0, True), ("문맥 한도 초과", 60_000, False)):
+            with self.subTest(why=why):
+                plugin._session.clear()
+                plugin._session["m1"] = {"recent": [], "current": None, "prefix": prefix}
+                self.slots[0]["is_processing"] = busy
+                agent = FakeAgent("anthropic", "claude-haiku-5-5")
+                d = self.main_turn(agent, judged(1))["decision"]
+                self.assertEqual((d.key, agent.switched), (HAIKU, []))
+                self.assertTrue(any(t.startswith(f"로컬 불가({why}") for t in d.tags), d.tags)
+
+    def test_risky_fast_or_named_effort_main_turn_never_asks_the_local_server(self):
+        for reply, text in ((judged(1, 2), "hello"), (judged(1, fast=0.9), "빨리"),
+                            (judged(1, named="run"), "effort low로 해줘")):
+            with self.subTest(text=text):
+                plugin._session.clear()
+                agent = FakeAgent("anthropic", "claude-haiku-5-5")
+                self.assertIn(self.main_turn(agent, reply, text)["decision"].key, (HAIKU, SOL))
+        self.open_url.assert_not_called()
+
+    def test_failed_judgement_leaves_local_for_the_session_model(self):
+        agent = FakeAgent("anthropic", "claude-haiku-5-5")
+        self.main_turn(agent, judged(1))
+        data = self.main_turn(agent, api.DecisionError("timeout"))
+        self.assertEqual((agent.provider, agent.model, data["decision"].key), ("anthropic", "claude-haiku-5-5", HAIKU))
+        self.assertIn("timeout", data["decision"].tags[0])
+
+    def test_heretic_is_not_automatic_but_manual_and_pin_still_work(self):
+        CONFIG["model_aliases"]["heretic-flash"] = {**CONFIG["model_aliases"]["local-flash"], "model": "Flash-Heretic"}
+        plugin._ctx.settings["local_alias"] = "heretic-flash"  # configured by hand
+        # Picker/save keep every local alias, including heretic.
+        self.assertEqual(plugin._local_alias(), "heretic-flash")
+        self.assertIn("heretic-flash", plugin._local_aliases())
+        self.assertIn("local:heretic-flash", [v for v, _ in plugin._pin_options()["로컬 모델"]])
+        self.assertEqual(list(plugin._auto_locals()), ["local-flash"])
+        avail = {"anthropic": ["claude-haiku-5-5"], "openai-codex": ["gpt-6-sol"]}
+        with patch.object(plugin, "_available", return_value=avail):
+            errors, _ = plugin._save_selection(
+                [{"provider": "anthropic", "model": "claude-haiku-5-5"},
+                 {"provider": "openai-codex", "model": "gpt-6-sol"}], "heretic-flash")
+            self.assertEqual(errors, [])
+            self.assertIn("heretic-flash", json.loads(plugin._models({"action": "available"}))["local"])
+        # Automatic main turns, judged or low-quota, stay on cloud.
+        agent = FakeAgent("anthropic", "claude-haiku-5-5")
+        self.assertEqual(self.main_turn(agent, judged(1), session="heretic-auto")["decision"].key, HAIKU)
+        self.assertEqual(agent.switched, [])
+        self.quota(anthropic=96, openai_codex=97)
+        agent = FakeAgent("anthropic", "claude-haiku-5-5")
+        self.assertEqual(self.main_turn(agent, judged(1), session="heretic-low")["decision"].key, HAIKU)
+        self.assertEqual(agent.switched, [])
+        # Automatic delegation, judged or low-quota, stays on cloud.
+        self.quota(anthropic=3, openai_codex=3)
+        self.assertEqual(self.route()["provider"], "anthropic")
+        self.quota(anthropic=96, openai_codex=97)
+        self.assertEqual(self.route()["provider"], "anthropic")  # quota still low
+        # Manual main tag and direct name still use the configured heretic alias.
+        manual = plugin._manual_main("#heretic-flash do it")
+        self.assertEqual(manual, ("local", "", "heretic-flash"))
+        agent = FakeAgent("anthropic", "claude-haiku-5-5")
+        data = {"state": {"prompt": "#heretic-flash do it"}, "manual": manual}
+        with patch.object(plugin, "_switch_provider", self._heretic_switch(agent)):
+            plugin._decide_turn(data, "heretic-manual", agent, "anthropic", "claude-haiku-5-5")
+        self.assertEqual((data["decision"].key, data["decision"].effort), ("custom/Flash-Heretic", "xhigh"))
+        agent = FakeAgent("anthropic", "claude-haiku-5-5")
+        d = self.main_turn(agent, judged(1, named="run"), "로컬 모델로 해줘", session="heretic-direct")["decision"]
+        self.assertEqual((d.key, d.tags), ("custom/Flash-Heretic", ["직접 지정"]))
+        # Manual delegation tag still uses it.
+        r = self.route(goal="#sub:heretic-flash write tests")
+        self.assertEqual((r["provider"], r["model"], r["reasoning_effort"]),
+                         ("custom", "Flash-Heretic", "xhigh"))
+        # Project pins still use it, on main turns and in delegation.
+        agent = FakeAgent("anthropic", "claude-haiku-5-5")
+        data = {"state": {}, "pin": "local:heretic-flash"}
+        with patch.object(plugin, "_switch_provider", self._heretic_switch(agent)):
+            plugin._decide_turn(data, "heretic-pin", agent, "anthropic", "claude-haiku-5-5")
+        self.assertEqual(data["decision"].key, "custom/Flash-Heretic")
+        plugin._lease_path().unlink(missing_ok=True)  # the manual tag above took the lease
+        with patch.object(plugin, "_project_route", return_value="local:heretic-flash"), \
+                patch.object(plugin, "_local_unavailable", return_value=""):
+            r = plugin._make_backend().route_task({"goal": "x"}, {"model": "default"})
+        self.assertEqual((r["model"], r["fallback_providers"]), ("Flash-Heretic", []))
+
+    def _heretic_switch(self, agent):
+        def switch(a, provider, model):
+            a.switched.append(model)
+            a.provider, a.model, a.base_url = "custom", "Flash-Heretic", "http://127.0.0.1:8080/v1"
+        return switch
 
     def test_three_reviewed_local_failures_escalate_and_failed_cloud_is_not_reused(self):
         backend = plugin._make_backend()

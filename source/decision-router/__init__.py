@@ -2,10 +2,11 @@
 user allowed.
 
   main turn   pre_llm_call asks the Decision API (Jev) once per turn what kind of work it is and how hard and important;
-              selection.py picks model and effort from the A/B test, AA scores, cost and quota, and the live agent is
-              moved to the chosen provider like /model. llm_request middleware applies model/effort (and decides itself,
-              within the session provider, when the agent cannot be found); post_api_request logs what ran;
-              transform_llm_output adds a one-line header. Fails open: any error leaves the turn unchanged.
+              selection.py picks model and effort from the A/B test, AA scores, cost and quota, with the local model as
+              a free candidate, and the live agent is moved to the chosen provider like /model. llm_request middleware
+              applies model/effort (and decides itself, within the session provider, when the agent cannot be found);
+              post_api_request logs what ran; transform_llm_output adds a one-line header. Fails open: any error leaves
+              the turn unchanged.
   subagents   delegation backend "decision" (delegation.backend: decision): a model named by the user is used as is,
               else each task is judged and picked by the same rules, with the local model as a free candidate.
   /router        status, setup, model (re-pick allowed models and the local model), doctor, on/off, quiet, context, report.
@@ -509,8 +510,8 @@ def _judged(j, answers: dict) -> dict:
 
 
 def _decide_turn(data: dict, session_id: str, agent, provider: str, model: str) -> None:
-    """Judge the turn and store data["decision"]. With a live agent every allowed provider is a candidate and the agent
-    is moved to the chosen one; without it only the session provider's models are."""
+    """Judge the turn and store data["decision"]. With a live agent every allowed provider and the local model are
+    candidates and the agent is moved to the chosen one; without it only the session provider's models are."""
     if agent is not None:
         provider, model = str(agent.provider or ""), str(agent.model or "")
     live = f"{provider}/{model}"
@@ -534,7 +535,7 @@ def _decide_turn(data: dict, session_id: str, agent, provider: str, model: str) 
     def fixed(key, effort, tag):
         """A model set by the project or the user: used as is, or the turn says why it could not be."""
         if key.startswith("local"):
-            error = _move_to_local(data, agent, key.partition(":")[2])
+            error = _move_to_local(data, agent, key.partition(":")[2], used=s.get("prefix", 0))
             if error:
                 data["error"] = f"{tag}: {error}"
                 return
@@ -554,7 +555,10 @@ def _decide_turn(data: dict, session_id: str, agent, provider: str, model: str) 
     allowed = router.load(_config_path())
     providers = {c["provider"] for c in allowed}
     usage = _usage(providers, block=False)
-    if agent is not None and _local_route() and router.all_low(providers, usage) and not _move_to_local(data, agent):
+    local = _auto_local_route() if agent is not None else None
+    local_key = router.key(local) if local else None
+    if agent is not None and local and router.all_low(providers, usage) and \
+            not _move_to_local(data, agent, used=s.get("prefix", 0)):
         return commit(f"{agent.provider}/{agent.model}", LOCAL_EFFORT, ["잔량 부족 → 로컬"])
     cands = [c for c in allowed if agent is not None or c["provider"] == provider]
     ab = _ab(block=False)
@@ -566,11 +570,16 @@ def _decide_turn(data: dict, session_id: str, agent, provider: str, model: str) 
     try:
         r = _ask(data["state"], pol.turn_questions(named), float(_cfg("timeout_s", TURN_TIMEOUT)))
     except api.DecisionError as exc:
+        if local and live == local_key and s["base"] != live:
+            return fixed(s["base"], "", f"판단 실패({exc.reason()}) → 세션 모델")
         data["error"] = exc.reason()
         return
     j = pol.judge(r.answers, named)
     s["fast"] = j.fast or (j.cont >= pol.CONT_HOLD and fast_prev)
     table = sel.facts(cands, aa, ab, j.category, j.difficulty)
+    if local and (lf := sel.local_fact(local["model"], aa, ab, _cfg("local_ab_name", ""),
+                                       j.category, j.difficulty)) is not None:
+        table[(local_key, LOCAL_EFFORT)] = lf
     level = sel.need(j.difficulty, j.importance)
     kept = router.drop_low_quota({router.key(c): c for c in cands}, usage)
     judged = _judged(j, r.answers)
@@ -580,8 +589,16 @@ def _decide_turn(data: dict, session_id: str, agent, provider: str, model: str) 
     if j.cont >= pol.CONT_HOLD and assigned:
         s["assigned"] = assigned
 
+    pool = set(kept)
+    if local_key:
+        pool.add(local_key)
+
     def pick(key="", effort="", fast=j.fast):
-        return sel.choose(table, level, lambda p: (p[0] == key if key else p[0] in kept) and effort in ("", p[1]), fast)
+        def usable(p):
+            if p[0] == local_key:
+                return not key and not effort and p[0] in pool
+            return (p[0] == key if key else p[0] in pool) and effort in ("", p[1])
+        return sel.choose(table, level, usable, fast)
 
     target = named["models"].get(j.model)
     if j.intent == "delegate":
@@ -598,29 +615,42 @@ def _decide_turn(data: dict, session_id: str, agent, provider: str, model: str) 
     elif j.intent == "run" and pick(effort=named["effort"]):
         return commit(*pick(effort=named["effort"])[0], ["effort 지정", *tags], r, **judged)
 
-    ranked = passing = pick()
-    if j.fast:
-        tags.append("빠른 처리")
-    else:  # both subscriptions are flat-rate: among passing models spare the one that is running out faster
-        balanced = sel.balance(ranked, providers, usage)
-        if balanced and balanced[0] != ranked[0]:
-            tags.append("구독 균형")
-        ranked = balanced
-    best, last = ranked[0], (s["current"] or live, s.get("effort") or default_effort)
-    if last in table and last[0] in kept:
-        same = [p for p in ranked if p[0] == last[0]]
-        old, new = (router.price(k.split("/", 1)[1], aa, default_effort) for k in (last[0], best[0]))
-        if j.cont >= pol.CONT_HOLD:
-            if last in passing or table[best]["index"] <= table[last]["index"]:
-                best = last
-                tags.append("이어감")
-        elif same and same[0][0] != best[0] and not j.fast and not pol.switch_pays(old, new, s.get("prefix", 0)):
-            best = same[0]
-            tags.append("전환비용 유지")
-    commit(*best, tags, r, **judged)
+    def rank():
+        rank_tags = []
+        ranked = passing = pick()
+        if j.fast:
+            rank_tags.append("빠른 처리")
+        else:  # both subscriptions are flat-rate: among passing models spare the one that is running out faster
+            balanced = sel.balance(ranked, providers, usage)
+            if balanced and balanced[0] != ranked[0]:
+                rank_tags.append("구독 균형")
+            ranked = balanced
+        best, last = ranked[0], (s["current"] or live, s.get("effort") or default_effort)
+        if last in table and last[0] in pool:
+            same = [p for p in ranked if p[0] == last[0]]
+            def price_of(k):
+                return [0, 0] if k == local_key else router.price(k.split("/", 1)[1], aa, default_effort)
+            old, new = price_of(last[0]), price_of(best[0])
+            if j.cont >= pol.CONT_HOLD:
+                if last in passing or table[best]["index"] <= table[last]["index"]:
+                    best = last
+                    rank_tags.append("이어감")
+            elif same and same[0][0] != best[0] and not j.fast and not pol.switch_pays(old, new, s.get("prefix", 0)):
+                best = same[0]
+                rank_tags.append("전환비용 유지")
+        return best, rank_tags
+
+    best, rank_tags = rank()
+    if local_key and best[0] == local_key:
+        if reason := _move_to_local(data, agent, used=s.get("prefix", 0)):
+            pool.discard(local_key)
+            best, rank_tags = rank()
+            rank_tags.append(reason if reason.startswith(("로컬 불가(", "로컬 전환 실패("))
+                             else f"로컬 불가({reason})")
+    commit(*best, [*tags, *rank_tags], r, **judged)
 
 
-def _move_to_local(data: dict, agent, alias: str = "") -> str:
+def _move_to_local(data: dict, agent, alias: str = "", used: int = 0) -> str:
     """Run this turn on a local model: a pinned alias, or the configured one behind the same guards as delegation.
     Returns why it cannot, "" when the live agent is on it."""
     local = _local_route(alias)
@@ -628,7 +658,7 @@ def _move_to_local(data: dict, agent, alias: str = "") -> str:
         return "로컬 모델 설정이 없습니다" if not local else "로컬로 전환할 수 없습니다(세션 에이전트 없음)"
     on_local = (agent.model, (agent.base_url or "").rstrip("/")) == (local["model"], str(local["base_url"]).rstrip("/"))
     if not alias:
-        reason = _local_unavailable(local, {"goal": data["state"]["prompt"]})
+        reason = _local_unavailable(local, {"goal": data["state"]["prompt"]}, used)
         if reason and not (on_local and reason == "다른 요청 처리 중"):  # already on local: that connection is ours
             return f"로컬 불가({reason})"
     try:
@@ -829,12 +859,13 @@ def _make_backend():
                 return {"provider": provider, "model": model, "label": "router: 프로젝트 고정", "fallback_providers": [],
                         **({"reasoning_effort": pin_effort} if pin_effort else {})}
             cands = {router.key(c): c for c in router.load(_config_path())}
-            local = _local_route()
+            local = _local_route()  # configured: manual tags and direct names still use it, including a heretic one
+            auto_local = _auto_local_route()  # automatic picks only: a heretic one is never picked by itself
             if local:
                 cands.pop(router.key(local), None)  # the local route must pass its guards, not enter as a cloud pick
             fast = (_session.get(_parent_session_id()) or {}).get("fast")
             if retry_of:
-                return _retry_task(task, cands, default, local, fast=fast)
+                return _retry_task(task, cands, default, auto_local, fast=fast)
             # What the user named in the message itself, in case the parent agent left it out of the task.
             assigned = (_session.get(_parent_session_id()) or {}).get("assigned") or {}
             named = task.get("decision_model") or ""
@@ -853,7 +884,7 @@ def _make_backend():
                                       {"ts": round(time.time()), "kind": "task", "task": task.get("index"), "manual": True,
                                        "effort": effort or None})
             if not result:
-                result = _route_task(task, cands, default, local,
+                result = _route_task(task, cands, default, auto_local,
                                      effort=effort or (assigned.get("effort") or ""), fast=fast)
             if local:
                 # An inherited fallback must not send a task to the local model without checking its budget and lease.
@@ -869,7 +900,7 @@ def _make_backend():
     return DecisionBackend()
 
 
-# ── local model (subagents only): model_aliases entry, one slot, lease until subagent_stop ──────────────────
+# ── local model: model_aliases entry, one slot, lease until subagent_stop ──
 
 LOCAL_LABEL = "로컬"
 LOCAL_EFFORT = "xhigh"  # every local route, whatever effort was named: the local model always runs at xhigh
@@ -889,6 +920,18 @@ def _local_aliases() -> dict:
         return router.local_choices(load_config_readonly().get("model_aliases"))
     except Exception:
         return {}
+
+
+def _auto_locals() -> dict:
+    """Local models the router may pick by itself; a heretic one is not automatic, but manual tags, direct names and pins still use it."""
+    return {a: v for a, v in _local_aliases().items()
+            if "heretic" not in a.casefold() and "heretic" not in str(v.get("model") or "").casefold()}
+
+
+def _auto_local_route() -> dict | None:
+    """The configured local route for automatic picks only, or None when it is a heretic one."""
+    alias = _local_alias()
+    return _local_route(alias) if alias in _auto_locals() else None
 
 
 def _is_local(provider: str, model: str) -> bool:
@@ -970,7 +1013,7 @@ def _local_lock_reason() -> str:
     return "다른 위임 처리 중" if _lease_active() else ""
 
 
-def _local_unavailable(route: dict, task: Mapping) -> str:
+def _local_unavailable(route: dict, task: Mapping, used: int = 0) -> str:
     if reason := _local_lock_reason():
         return reason
     try:
@@ -1003,7 +1046,8 @@ def _local_unavailable(route: dict, task: Mapping) -> str:
         count = len(text.encode())  # muse-inference has no tokenizer API; a text never has more tokens than bytes
     except Exception:
         return "토큰 수 확인 실패"
-    return f"문맥 한도 초과: {count} > {budget} 토큰" if count > budget else ""
+    total = count + used
+    return f"문맥 한도 초과: {total} > {budget} 토큰" if total > budget else ""
 
 
 def _go_local(task: Mapping, local: dict, row: dict, why: str) -> tuple[dict | None, str]:
@@ -1459,7 +1503,7 @@ MODELS_SCHEMA = {
                  "description": "pins_save: {project_id: 'provider/model' or 'provider/model@effort'} for every pinned project (omitted = unpinned)."},
         "message": {"type": "string", "description": "widget only: status text shown at the top (e.g. save result)."},
         "local_alias": {"type": "string", "description": "save only: model_aliases name of the local model for "
-                                                         "subagents; omit = unchanged, empty = off."},
+                                                         "main turns and subagents; omit = unchanged, empty = off."},
         "candidates": {"type": "array", "items": {"type": "object", "properties": {
             "provider": {"type": "string"}, "model": {"type": "string"}}, "required": ["provider", "model"]}}},
         "required": ["action"]},
@@ -1553,7 +1597,7 @@ def _pick_models() -> str:
         if pick == "__save__":
             break
         if pick == "__local__":
-            sel = ask("로컬 모델(서브 에이전트 전용, 1개)",
+            sel = ask("로컬 모델(메인 대화와 서브 에이전트, 1개)",
                       [{"value": "__off__", "label": "사용 안 함"}] +
                       [{"value": a, "label": ("✓ " if a == alias else "") + a, "description": _local_text(v)}
                        for a, v in locals_.items()])

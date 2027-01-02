@@ -1,7 +1,7 @@
 ---
 name: decision-model-router
 description: "Use when setting up model routing or delegating subagents."
-version: 0.24.3
+version: 0.25.0
 author: gary3207
 license: MIT
 ---
@@ -13,7 +13,8 @@ work; scores come from the user's A/B test and Artificial Analysis (AA). It work
 
 - **Main turns**: once `/router setup` has run, Jev judges category, difficulty and importance of every user turn and code
   picks the model and effort: A/B gate, AA gate, then the cheapest (the fastest if the user asks for speed), sparing the
-  subscription whose weekly quota is 20 points or more behind. The live agent is switched like `/model` (header line
+  subscription whose weekly quota is 20 points or more behind. The local model is a free candidate, so easy work runs on
+  it. The live agent is switched like `/model` (header line
   `⚙️ <model> · effort <e> · <category> · 난이도 N · 중요도 …` above the reply). Follow-ups keep the model and effort.
   With `desktop/plugin.js` installed on the Desktop computer (README, step 6), the pick also shows above the input while
   the turn runs.
@@ -99,13 +100,15 @@ user asks, for example because models changed or new scores are needed:
    `context`.
 4. Report each result's `route` (label = category, difficulty and importance, plus the provider/model/effort it ran on).
 
-## Local model (mainly for subagents, when `local_alias` is set)
+## Local model (when `local_alias` is set)
 
 The local model (a `model_aliases` entry on a llama-server or Splash server; currently `local-glimmer`, Muse Glimmer 1.5 on
-muse-inference port 8081) saves subscription tokens and takes one task at a time. A main turn runs locally only with a
-project pin (`local:<alias>`), when the user names it ("로컬로 해줘", `#glimmer`; that turn only), or when every
-subscription is below 5%. Every local route, main turn or subagent, runs at effort `xhigh`, whatever effort was named
-(`#sub:glimmer@low`). It needs `delegation.backend: decision`: with `default` Hermes never asks Decision Router, so `local_alias` has no effect. Older records mention GLM-5.3-Flash
+muse-inference port 8081) saves subscription tokens and takes one task at a time. A main turn runs locally when
+the work is easy enough for it to pass the gates (since 0.25.0; follow-ups favor the current model), with a project pin
+(`local:<alias>`), when the user names it ("로컬로 해줘", `#glimmer`), or when every subscription is below 5%. If it is
+unavailable a cloud model answers and the header says `로컬 불가(<reason>)`. A `heretic` alias is never picked
+automatically; explicit selection and project pins can still use it. Every local route, main turn or subagent, runs at effort `xhigh`, whatever effort was named
+(`#sub:glimmer@low`). Delegation needs `delegation.backend: decision`: with `default` Hermes never asks Decision Router, so no task goes local. Older records mention GLM-5.3-Flash
 (`local-flash`, `#sub:flash`, 65,536-token slot); that setup is retired.
 
 **Division of work: you design and review, the local model implements.** It does well on implementation whose design

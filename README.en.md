@@ -6,7 +6,7 @@ Picks a model and reasoning effort suited to the work from the **models allowed 
 
 | Target | Method | Model scope |
 |---|---|---|
-| **Each main conversation turn** | The `pre_llm_call` hook asks Jev once per turn for category, difficulty and importance → code picks model and effort from the A/B test, AA scores, cost and quota ([rules](#model-selection-rules-0220-0230)) → moves the session agent if the provider differs ([below](#main-turn-provider-switching-060)) → the `llm_request` middleware applies them | All allowed models (mixed providers) |
+| **Each main conversation turn** | The `pre_llm_call` hook asks Jev once per turn for category, difficulty and importance → code picks model and effort from the A/B test, AA scores, cost and quota ([rules](#model-selection-rules-0220-0230)) → moves the session agent if the provider differs ([below](#main-turn-provider-switching-060)) → the `llm_request` middleware applies them | All allowed models (mixed providers) + the local model |
 | **Subagent tasks** (`delegate_task`) | The model the user named, if any. Otherwise the `decision` delegation backend (`delegation.backend: decision`) picks per task by the [same rules](#model-selection-rules-0220-0230) as main turns | All allowed models (mixed providers) + the local model |
 
 Scores come from the author's own [A/B test](https://github.com/gary3207/00.Model_AB_Test) and Artificial Analysis (AA). Parts of main-turn routing draw on [okjpg/jev-hermes-router](https://github.com/okjpg/jev-hermes-router) (MIT; see attribution below).
@@ -57,9 +57,10 @@ A model and effort pair must pass these gates **in turn**; scores are never blen
 
 Pairs the A/B test did not measure are used only when no measured pair passes.
 
+**The local model is a candidate** (on main turns since 0.25.0). It counts as free, so it has an advantage when it passes and cost is the priority. When it is unavailable, the router picks again from cloud candidates. A local model with `heretic` in its name is never picked automatically; explicit selection and project pins remain available.
+
 For delegation only:
 
-- **The local model is a candidate**: It counts as free, so it wins whenever it passes. When it is unavailable, the router picks again from cloud candidates. The result depends on the current benchmark and quota data.
 - **Speed**: If the user's message asked for speed, tasks delegated for that request also go to the fastest passing model.
 - **Failed judgement**: If Jev does not answer, the task counts as other, difficulty 5, normal importance. If no allowed model has an AA score, the default Hermes delegation route is used.
 
@@ -71,7 +72,7 @@ For delegation only:
 | "Opus 5.6 xhigh로 위임해줘" (delegate to Opus 5.6 xhigh) | Subagent tasks of this request run on that model and effort |
 | "소넷으로 요약해줘" (use Sonnet) | Sonnet, at the cheapest effort that passes |
 | "effort xhigh로 검토해줘" (effort xhigh) | xhigh, with the model chosen by the rules |
-| "로컬로 해줘", "글리머로 해줘" (use the local model) | The local model for this turn only, or the reason why not |
+| "로컬로 해줘", "글리머로 해줘" (use the local model) | The local model for this turn, or the reason why not. Later turns follow the rules again |
 | "Opus랑 Sol 중 뭐가 나아?" (which is better?) | Only a mention: the usual rules |
 | A model or version that is not allowed | Never replaced silently: the main conversation answers with the current model and says why; a delegation is refused |
 
@@ -109,7 +110,7 @@ llm_request middleware
 
 ### Rules
 - **Candidates**: The models on the allowlist (`candidates.json`). A model without an AA index or cost is never picked automatically but can be named directly.
-- **Quota**: When a provider has less than 5% remaining and another provider has quota available, its models are removed from the candidates. When all are low and a local model is configured and idle, main turns and delegations go to the local model (main-turn header: `잔량 부족 → 로컬`; they return to cloud models when quota recovers). If the local model is unavailable or quota is unknown, all cloud candidates are retained. Project pins, manual tags and `decision_model` take priority.
+- **Quota**: When a provider has less than 5% remaining and another provider has quota available, its models are removed from the candidates. When all are low and a local model is configured, eligible for automatic selection, and idle, main turns and delegations go to the local model (main-turn header: `잔량 부족 → 로컬`; normal selection resumes when quota recovers). If the local model is unavailable or quota is unknown, all cloud candidates are retained. Project pins, manual tags and `decision_model` take priority.
 - **Score refresh**: A/B results and AA are read again every 24 hours. A/B results come from the overall ranking on each category page (`docs/coding.md`, `reasoning.md`, `summary.md`, `classification.md`). On failure the last good data stays in use, and after 2 days the status line says so (`A/B 점수 N일 전`). If the A/B pages change layout and the totals no longer add up, the new scores are not accepted. Set `local_ab_name` to the local model's row name.
 - **Delegation labels**: The result label shows the judgement, such as `router 코딩 · 난이도 4 · 중요도 보통` (category, difficulty, importance), or `로컬(코딩 · 난이도 2 · 중요도 보통)` for the local model.
 - **Cost baseline**: The comparison baseline for `/router report` is **the model the session started with**, even across provider switches. If the user changes the model manually with `/model`, that model becomes the new baseline and continuation detection starts over.
@@ -126,9 +127,16 @@ llm_request middleware
 - **Switching in the middle of long conversations has not been sufficiently tested.** This includes long histories mixing Anthropic signed thinking blocks and Codex encrypted reasoning items, and histories with many accumulated tool calls.
 - **Already-running Hermes processes require a restart.** Plugin code is read once at process startup.
 
-## Local model delegation (subagents only)
+## Local model
 
-The local model is chosen automatically only for subagent delegation. The main conversation runs on it only when a project pins it (`local:<alias>`), when the user names it ("로컬로 해줘", `#glimmer`), or when every subscription is below 5%.
+To save subscription tokens, easy work goes to the local model in both the main conversation and subagent delegation, as long as the local model passes the score gates. It also runs when the user names it ("로컬로 해줘", `#glimmer`), when a project pins it (`local:<alias>`), or when every subscription is below 5%.
+
+In the main conversation:
+
+- **Follow-ups favor their existing model.** An easy follow-up can stay on the cloud, while a follow-up too difficult for the local model can switch to the cloud.
+- **A new easy topic** can switch to local when the model passes the gates and the conversation fits its context. Processing a long history after the switch can delay the first answer.
+- **When local is unavailable**, a cloud model answers and the header shows `로컬 불가(사유)`. The same applies when the conversation exceeds the local context limit.
+- **When Jev does not answer**, the difficulty is unknown, so a conversation that was on local returns to the session's own model.
 
 Register a llama-server or Splash model in Hermes `model_aliases` and specify it as Decision Router's `local_alias`. Only one local model is specified; Decision Router does not start the server or switch models. The current example is Muse Glimmer 1.5 (`local-glimmer`, muse-inference on 8081). Qwen4 (Splash) and GLM-5.3-Flash in earlier records are no longer the default local route.
 
@@ -154,8 +162,8 @@ The first matching row decides where work goes.
 | Situation | Subagent delegation | Main conversation |
 |---|---|---|
 | Project pin, manual tag, model named in the message, or `decision_model` | The named model | The named model |
-| Every subscription below 5% | Local | Local (returns to cloud when quota recovers) |
-| Anything else | Cloud or local by the [rules](#model-selection-rules-0220-0230) (easy work goes local) | Cloud model by the same rules |
+| Every subscription below 5% | Local if eligible for automatic selection | Local if eligible; normal selection resumes when quota recovers |
+| Anything else | Cloud or local by the [rules](#model-selection-rules-0220-0230) (easy work goes local) | Cloud or local by the same rules |
 
 If the local model is busy or not responding, work goes to a cloud model, except when the user named it: a delegation is refused and the main conversation shows the reason.
 
@@ -269,7 +277,7 @@ Open a **new session** and ask `decision-model-router 설정해줘`.
 - In the desktop app, a checkbox selection screen appears in the chat. Check only the models to allow and press **Save**. The button changes to "저장 요청 전송됨 ✓" once the request is delivered.
 - The picker file is written to `.decision-router/` (git-ignored) in the conversation's working folder. Hermes desktop does not render HTML from outside the working folder inside the chat (only a file card), and saving does not work from the side preview pane.
 - In a messenger or CLI, use clarify multi-select.
-- Choose one local model not from the allowlist but from Hermes `model_aliases` entries with `model` and `base_url` (custom endpoint). Changing it via the selection screen's "local model" item or `/router model` saves it in `local_alias`; it is used for subagent delegation and for main turns when every subscription is below 5%.
+- Choose one local model not from the allowlist but from Hermes `model_aliases` entries with `model` and `base_url` (custom endpoint). Changing it via the selection screen's "local model" item or `/router model` saves it in `local_alias`; it is used for main turns and subagent delegation. Models with `heretic` in the name remain available for explicit selection and project pins, but are never picked automatically.
 - On saving, the selection is validated against the models authenticated in this environment. It is stored in `$HERMES_HOME/decision-router/candidates.json` separately for each profile.
 - The selection screen can be reopened after saving. Ask `라우터 허용 모델 다시 고르기` in chat or use `/router model`.
 - To exclude specific projects, ask `라우팅 제외 프로젝트 선택해줘` in chat, check the projects, and save. Registered projects are selected per profile; excluded projects retain the existing model for main conversations and use the default delegation path for subagents. If project identification fails, Jev routing is skipped for that call for safety.
@@ -359,6 +367,7 @@ If `provider`, `model`, and `api_mode` in the output differ from their initial v
 ## Changelog
 | Version | Changes |
 |---|---|
+| 0.25.0 | Easy main-conversation work also runs on the local model when it passes the gates, saving subscription tokens (same rules as delegation). When local is unavailable, the reason is shown and a cloud model answers. Conversation length counts toward the local context limit. If Jev does not answer, a conversation on local returns to its own model. Local models named `heretic` are never picked automatically (project pins still work) |
 | 0.24.3 | Fixed A/B scores stuck at December 27 after the A/B repository changed layout (`questions.md` and `failures.md` removed): three-run average scores and times are read from the category pages, and difficulty now has 6 levels to match the A/B test's new L6. Old scores are now flagged after 2 days instead of 7 |
 | 0.24.2 | The local model always runs at effort `xhigh`: project pins, tags, models named in a sentence, the low-quota switch and delegation, whatever effort was named. Fixed main turns on the local model not sending an effort at all, which showed `effort 기본` in the header (including local turns where routing is skipped because of an image or a Jev error) |
 | 0.24.1 | Fixed picking a subscription that had reached its usage limit, which showed `provider 전환 실패 … is not connected`: a provider whose logins are all in cooldown now counts as 0% quota instead of unknown (main turns, delegation and the switch to local) |
